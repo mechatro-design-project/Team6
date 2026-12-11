@@ -1,0 +1,313 @@
+
+#include <math.h>
+
+// ========================================
+// 1. ピン設定
+// ========================================
+
+// スイッチ
+const int swPins[4] = {A0, A1, A2, A3};
+
+// 左モーター
+const int AIN1 = 4;
+const int AIN2 = 7;
+const int PWMA = 5;
+
+// 右モーター
+const int BIN1 = 8;
+const int BIN2 = 9;
+const int PWMB = 6;
+
+// モータードライバー動作許可
+const int STBY = 10;
+
+// ========================================
+// 2. パラメータ設定
+// ========================================
+
+// trueに変更するとモーターが動く
+const bool MOTOR_ENABLE = false;
+
+// モーターの回転方向補正
+const int LEFT_SIGN  = 1;
+const int RIGHT_SIGN = 1;
+
+// 最大PWM値（0～255）
+const int MAX_PWM = 130;
+
+// ベクトルが小さい場合は停止
+const float STOP_THRESHOLD = 0.01;
+
+// 旋回の比例ゲイン
+const float KP = 2.0;
+
+// 各スイッチの方向（度）
+const float angles[4] = {
+  0.0, 90.0, 180.0, 270.0
+};
+
+bool detected[4];
+
+// ========================================
+// 3. 初期設定
+// ========================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // 最初にドライバーを停止
+  digitalWrite(STBY, LOW);
+  pinMode(STBY, OUTPUT);
+
+  // スイッチ入力
+  for (int i = 0; i < 4; i++) {
+    pinMode(swPins[i], INPUT_PULLUP);
+  }
+
+  // モーター出力
+  pinMode(AIN1, OUTPUT);
+  pinMode(AIN2, OUTPUT);
+  pinMode(PWMA, OUTPUT);
+
+  pinMode(BIN1, OUTPUT);
+  pinMode(BIN2, OUTPUT);
+  pinMode(PWMB, OUTPUT);
+
+  stopMotors();
+
+  if (MOTOR_ENABLE) {
+    digitalWrite(STBY, HIGH);
+  }
+
+  Serial.println("System Ready");
+}
+
+// ========================================
+// 4. モーター制御関数
+// ========================================
+
+void setMotor(int in1, int in2,
+              int pwmPin, int speed) {
+
+  speed = constrain(speed, -255, 255);
+
+  if (speed > 0) {
+
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+
+  } else if (speed < 0) {
+
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+
+  } else {
+
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+  }
+
+  analogWrite(pwmPin, abs(speed));
+}
+
+void drive(int left, int right) {
+
+  setMotor(AIN1, AIN2, PWMA,
+           left * LEFT_SIGN);
+
+  setMotor(BIN1, BIN2, PWMB,
+           right * RIGHT_SIGN);
+}
+
+void stopMotors() {
+  drive(0, 0);
+}
+
+// ========================================
+// 5. メインループ
+// ========================================
+
+void loop() {
+
+  // --------------------------------------
+  // スイッチの読み取り
+  // --------------------------------------
+
+  int enemyCount = 0;
+
+  for (int i = 0; i < 4; i++) {
+
+    detected[i] =
+      digitalRead(swPins[i]) == LOW;
+
+    if (i != 0 && detected[i]) {
+      enemyCount++;
+    }
+  }
+
+  // --------------------------------------
+  // 持ち主への引力係数
+  // --------------------------------------
+
+  float alpha = 1.0;
+
+  if (enemyCount == 2) {
+    alpha = 0.5;
+  }
+
+  if (enemyCount >= 3) {
+    alpha = 0.0;
+  }
+
+  // --------------------------------------
+  // 合成ベクトルの計算
+  // --------------------------------------
+
+  float Fx = 0.0;
+  float Fy = 0.0;
+
+  for (int i = 0; i < 4; i++) {
+
+    if (!detected[i]) {
+      continue;
+    }
+
+    float theta = angles[i] * PI / 180.0;
+
+    float weight;
+
+    if (i == 0) {
+
+      // 持ち主：引力
+      weight = alpha;
+
+    } else {
+
+      // 他人：斥力
+      weight = -1.0;
+    }
+
+    Fx += weight * cos(theta);
+    Fy += weight * sin(theta);
+  }
+
+  // 微小な計算誤差を除去
+  if (abs(Fx) < 0.0001) Fx = 0;
+  if (abs(Fy) < 0.0001) Fy = 0;
+
+  // --------------------------------------
+  // ベクトルの大きさと角度
+  // --------------------------------------
+
+  float magnitude =
+    sqrt(Fx * Fx + Fy * Fy);
+
+  float targetAngle =
+    atan2(Fy, Fx) * 180.0 / PI;
+
+  // 表示角度を0～360度に変換
+  if (targetAngle < 0) {
+    targetAngle += 360.0;
+  }
+
+  // --------------------------------------
+  // 左右モーターの指令値
+  // --------------------------------------
+
+  int leftPWM = 0;
+  int rightPWM = 0;
+
+  if (magnitude >= STOP_THRESHOLD) {
+
+    // -180～180度に変換
+    float error = targetAngle;
+
+    if (error > 180.0) {
+      error -= 360.0;
+    }
+
+    // 大きさに応じた前進速度
+    float forward =
+      min(magnitude, 1.0f) * MAX_PWM;
+
+    // 角度が大きい場合はその場旋回
+    if (abs(error) > 45.0) {
+      forward = 0;
+    }
+
+    // 旋回速度
+    float turn = KP * error;
+
+    turn = constrain(
+      turn, -MAX_PWM, MAX_PWM
+    );
+
+    // 左右の車輪速度
+    leftPWM = constrain(
+      forward - turn, -MAX_PWM, MAX_PWM
+    );
+
+    rightPWM = constrain(
+      forward + turn, -MAX_PWM, MAX_PWM
+    );
+  }
+
+  // --------------------------------------
+  // モーター駆動
+  // --------------------------------------
+
+  if (MOTOR_ENABLE) {
+    drive(leftPWM, rightPWM);
+  } else {
+    stopMotors();
+  }
+
+  // --------------------------------------
+  // シリアルモニターへの表示
+  // --------------------------------------
+
+  Serial.print("SW: ");
+
+  for (int i = 0; i < 4; i++) {
+    Serial.print(detected[i]);
+    Serial.print(" ");
+  }
+
+  Serial.print(" | Enemy: ");
+  Serial.print(enemyCount);
+
+  Serial.print(" | Alpha: ");
+  Serial.print(alpha, 2);
+
+  Serial.print(" | Fx: ");
+  Serial.print(Fx, 2);
+
+  Serial.print(" | Fy: ");
+  Serial.print(Fy, 2);
+
+  Serial.print(" | Mag: ");
+  Serial.print(magnitude, 2);
+
+  Serial.print(" | Angle: ");
+
+  if (magnitude < STOP_THRESHOLD) {
+    Serial.print("STOP");
+  } else {
+    Serial.print(targetAngle, 1);
+    Serial.print(" deg");
+  }
+
+  Serial.print(" | L: ");
+  Serial.print(leftPWM);
+
+  Serial.print(" | R: ");
+  Serial.print(rightPWM);
+
+  Serial.print(" | Motor: ");
+  Serial.println(
+    MOTOR_ENABLE ? "ON" : "OFF"
+  );
+
+  delay(100);
+}
