@@ -1,0 +1,72 @@
+#include <math.h>
+
+struct Pose {
+  double xMm = 0.0;
+  double yMm = 0.0;
+  double headingDeg = 0.0;
+};
+
+class Localization {
+ public:
+  bool begin(double initialYawDeg) {
+    if (!isfinite(initialYawDeg)) return false;
+
+    originYawDeg_ = initialYawDeg;
+    pose_ = Pose{};
+    ready_ = true;
+    return true;
+  }
+
+  // 車輪の移動量は前回の更新からの差分。前進を正とする。
+  // yawDeg は9軸センサから取得した向き。時計回りを正とする。
+  bool update(double leftTravelMm, double rightTravelMm, double yawDeg) {
+    if (!ready_ || !isfinite(leftTravelMm) ||
+        !isfinite(rightTravelMm) || !isfinite(yawDeg)) {
+      return false;
+    }
+
+    double heading = fmod(yawDeg - originYawDeg_, 360.0);
+    if (heading < 0.0) heading += 360.0;
+
+    // 359°から1°への変化を、右に2°の回転として扱う。
+    double turn = heading - pose_.headingDeg;
+    if (turn > 180.0) turn -= 360.0;
+    if (turn < -180.0) turn += 360.0;
+
+    const double midHeadingRad = (pose_.headingDeg + turn / 2.0) * kDegToRad;
+    const double travelMm = (leftTravelMm + rightTravelMm) / 2.0;
+
+    pose_.xMm += travelMm * cos(midHeadingRad);
+    pose_.yMm += travelMm * sin(midHeadingRad);
+    pose_.headingDeg = heading;
+    return true;
+  }
+
+  Pose getPose() const { return pose_; }
+
+ private:
+  static constexpr double kDegToRad = 3.141592653589793 / 180.0;
+  bool ready_ = false;
+  double originYawDeg_ = 0.0;
+  Pose pose_;
+};
+
+void setup() {
+  Serial.begin(9600);
+  Localization localization;
+
+  localization.begin(30.0);
+  localization.update(500.0, 500.0, 30.0);   // 前進500 mm
+  localization.update(90.0, -90.0, 120.0);  // その場で右に90°
+  localization.update(200.0, 200.0, 120.0); // 前進200 mm
+
+  const Pose pose = localization.getPose();
+  Serial.print("X mm: ");
+  Serial.println(pose.xMm, 1);
+  Serial.print("Y mm: ");
+  Serial.println(pose.yMm, 1);
+  Serial.print("Heading deg: ");
+  Serial.println(pose.headingDeg, 1);
+}
+
+void loop() {}
