@@ -2,6 +2,7 @@
 
 制御ロジックがモータの配線やセンサの取得手順に依存せず、二人でモジュールごとに開発できるようにする。
 この文書は今後実装する公開関数とデータ形式の仕様案であり、現在のコードにこれらの API が実装済みという意味ではない。
+センサ取得とNanoのXSHUT同期の初期実装は [firmware](firmware/README.md) にある。センサの公開APIは `Team6` 名前空間に置く。モータとの統合と位置推定APIは未実装で、実機確認も未実施。
 
 既存のコード・README・シミュレータは暫定の参考資料として扱い、記載された構成や動作を実機の確認済み仕様とはみなさない。
 実機の部品・配線と、合意したインターフェースを基準に各モジュールを実装・検証する。
@@ -97,6 +98,7 @@ struct EdgeReading {
 
 struct InfraredReading {
   float directionDeg = 0.0f;  // 機体に対する受光器の向き
+  bool carrierDetected = false; // KY-022の出力活動。許可判定とは分ける
   bool authorizedDetected = false;
   DataStatus status = DataStatus::NotReady;
   uint32_t sampledAtMs = 0;
@@ -249,6 +251,8 @@ MPU6050は磁気センサを持たない6軸IMUなので、絶対方位を直接
 `authorizedDetected` を満たす具体的な信号条件を実装前に決める。
 現行方式を使う場合は「所定の38kHz信号を検出した」ことを許可条件とし、特定人物を認証できる意味にはしない。
 固有IDが必要な場合は、送受信方式とデコード処理を追加する。
+初期実装では `carrierDetected` で受光候補を返し、未決定の許可パターンを推測して許可しないよう `authorizedDetected` は既定でfalseとする。
+任意の受光を許可として扱う方針を採用する場合だけ、`Team6SensorConfig.h` の明示設定で切り替える。設定を変えても固有IDのデコードは実装されない。
 
 ## 7. 分担時の確認
 
