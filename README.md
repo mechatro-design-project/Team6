@@ -5,7 +5,7 @@
 > 新しい公開APIと確認事項は [モジュール間インターフェース](MODULE_INTERFACES.md) に整理しています。APIの実装と実機検証は今後行います。
 > センサの新構成は外周ToF14個・落下防止ToF4個・IR14個です。ESP32-S3とNanoをREQ/ACKの2本で同期する、追加変換器なしの [ピン割り当て・配線案](WIRING.md) を参照してください。以下の本文と既存コードには旧構成が残っています。
 > 位置情報用センサはMPU6050（6軸）、エンコーダなしです。モータ信号・IMU・全GPIOの用途も上記配線案に集約しています。XY位置推定方式は未確定です。
-> 新しい [ESP32センサ取得・Nano XSHUT制御](firmware/README.md) は `firmware/` と `libraries/Team6Sensors/` にあります。以下の旧スケッチとは別にビルドする実装で、実機確認は未実施です。
+> 新しい [ESP32センサ取得・Nano XSHUT制御](firmware/README.md) は `firmware/` と `libraries/Team6Sensors/` にあります。制御担当向けの [要求仕様と利用方法](firmware/SENSOR_REQUIREMENTS.md) を参照してください。外周ToF2個・前側ToF1個・IR2個・IMU・Nano同期の基本試験は利用者の実機ログで確認しました。全数構成・1kHz許可判定・走行試験は未確認です。
 
 プロジェクト科目6班「逃げる皿」の ESP32-S3 用コントロールプログラムです。
 

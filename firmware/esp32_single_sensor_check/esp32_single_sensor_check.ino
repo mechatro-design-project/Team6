@@ -27,9 +27,9 @@ void loop() {
   if (outputRow == 0) {
     const auto d = Team6::getDistanceReadings()[0];
     const auto ir = Team6::getInfraredReadings()[0];
-    Serial.printf("tof,mm=%u,status=%u,ir=%u,irStatus=%u,link=%u\n",
+    Serial.printf("tof,mm=%u,status=%u,ir=%u,auth=%u,irStatus=%u,link=%u\n",
                   d.distanceMm, unsigned(d.status), ir.carrierDetected,
-                  unsigned(ir.status), Team6::sensorLinkHealthy());
+                  ir.authorizedDetected, unsigned(ir.status), Team6::sensorLinkHealthy());
   } else if (outputRow == 1) {
     const auto m = Team6::getImuReading();
     Serial.printf("accel,mm/s2=%.1f,%.1f,%.1f,status=%u\n",

@@ -10,11 +10,16 @@
 |---|---|
 | `nano_xshut/nano_xshut.ino` | NanoのREQ/ACK、XSHUT 14本のLOW/高インピーダンス制御 |
 | `esp32_sensor_monitor/esp32_sensor_monitor.ino` | ESP32のセンサ取得・シリアル確認用メイン |
+| `esp32_dual_sensor_check/esp32_dual_sensor_check.ino` | ToF・IRを各2個つないだ確認用 |
 | `../libraries/Team6Sensors/src/Team6Pins.h` | 両ボード共通のピン番号 |
 | `../libraries/Team6Sensors/src/Team6Sync.h` | 両ボード共通の同期状態機械と時定数 |
 | `../libraries/Team6Sensors/src/Team6Sensors.h` | 戻り値と公開API（`Team6`名前空間） |
 | `../libraries/Team6Sensors/src/Team6Sensors.cpp` | ESP32のToF・IR・IMU取得、校正、故障保持 |
-| `../libraries/Team6Sensors/src/Team6SensorConfig.h` | 赤外線の許可判定ポリシー |
+| `../libraries/Team6Sensors/src/Team6SensorConfig.h` | 測距・校正・期限・方向・IR波形の設定 |
+| `../libraries/Team6Sensors/src/Team6Infrared.h` | 1kHzの包絡線パターン判定 |
+| `../libraries/Team6Sensors/src/Team6SensorPolicy.h` | 有効期限と落下リスクの共通判定 |
+| `SENSOR_REQUIREMENTS.md` | 要求と実装・検証の対応、制御側の利用方法 |
+| `../tests/sensor_acquisition_test.cpp` | 実装本体を模擬I²C/GPIOへ接続する試験 |
 | `../tests/sync_protocol_test.cpp` | 共通の状態機械のネイティブ試験 |
 
 ## Arduino IDEで準備する
@@ -60,12 +65,59 @@ NanoとのSTEPは14回まで進めるが、1個目以外のToFは初期化しな
 `seen=0`の`age`には測定結果からの経過時間という意味はない。
 通常の`tof,mm=0,status=2`は「0mmを有効に測定した」という意味ではない。生値を制御にそのまま使用しない。
 
+### 距離・受光センサを各2個つないだ場合
+
+`esp32_dual_sensor_check/esp32_dual_sensor_check.ino` をESP32へ書き込む。
+前側落下防止を接続しない場合は、スケッチ先頭の `CheckFrontEdge = false` にする。
+共有ライブラリも対応版へ更新する。Nanoは既存コードのまま。
+
+| 接続 | 1個目（sensor=0） | 2個目（sensor=1） |
+|---|---|---|
+| VL53L0X XSHUT | Nano D2 | Nano D3 |
+| VL53L0X SDA / SCL | ESP32 GPIO8 / GPIO9 | 同じI²Cバスへ並列接続 |
+| 起動後のToFアドレス | 0x30 | 0x31 |
+| KY-022 OUT | MUX C0 | MUX C1 |
+
+電源・GND・GY-521・MUXのSIG/選択ピン・Nano同期線は1個試験時と同じ。
+Nano D4〜D12/A0〜A2には他のToFを接続しない。
+このモードは最初の2個だけ初期化し、2個のToFとIRを交互に取得する。
+Nanoの残りSTEPを進める間は、余分なToFの出現と割り当て済みアドレスの消失を検査する。
+落下防止4個は起動せず、`allEdgesSafe()`は常にfalse、校正は拒否する。
+
+シリアル115200bpsで `sensor=0` と `sensor=1` がそれぞれ表示される。
+それぞれの前に物体を置いて `tofMm` が独立に変わるか、IR送信器を向けて `ir=1` になるかを確認する。
+`status=1`と`link=1`が正常の目安。`tofraw,sensor=0/1`は各ToFの診断値で、意味は1個試験時と同じ。
+受光の表示は200ms保持するため、両方に光が届けば両方とも1になり得る。
+`r`で再初期化する。モータ電源は外して試験する。
+
+### 各2個に前側落下防止1個を追加した場合
+
+上記の2個用スケッチを `CheckFrontEdge = true`（現在の既定値）で使う。
+`DualSensorFrontBench` モードになり、外周ToF0/1・IR C0/C1・GY-521に加え、
+前側落下防止ToFだけを起動する。共有ライブラリもこのモードの対応版へ更新する。
+
+- 前側ToFのXSHUT → **ESP32 GPIO14**（基板の14番表記。物理的な14本目ではない）。
+- 前側ToFのSDA/SCL → 他のToFと同じGPIO8/GPIO9のバス。
+- 前側ToFの電源・GND → 他のToFと同じ。起動後アドレスは全数モードと同じ `0x3E`。
+- 残り3個の落下防止センサーは起動しない。Nanoの未使用XSHUTに他のToFをつながない。
+
+`edgeFront,mm=...,status=1`で前側の距離を確認できる。`edgeRaw`は前側ToFの診断値。
+モータ電源を外したまま、前側ToFを机面へ向けて静止させて `c` を送ると、前側1個だけを校正する。
+各センサー16個の新規有効値・10〜300mm・ばらつき20mm以内・5秒の上限は全数モードと同じ。
+`calibrated=1`になった後、机面までの距離を基準値+25mmより大きくすると `detected=1` になる。
+`risk`は、測距無効・古い・未校正・端検出のどれかが成立すれば1となる。
+机の端で測距不能になった場合も危険として扱う。`detected=0`だけで安全と判断しない。
+他の3方向は未確認なので、前側の校正が成功しても **`edgeSafe=0` のままが正常**。
+
+この試験でNano経由/ESP32直結のXSHUT・複数アドレス・IRのMUX切替を確認できる。
+全数の動作確認には、段階的に増設して電源電圧・通信・更新周期・光学干渉を確認し、最後に4方向全部を校正する。
+
 ### 全18個をつないだ場合
 
 1. モータ電源を外す。GY-521やToF基板の電源・信号電圧は配線文書に従って確認する。
 2. 両ボードへ書き込み、USBと機体側電源の逆流・未給電側への信号給電を避けて接続する。
 3. Nanoにはシリアルコマンドを送らない。外周14個を停止させ、ESP32のRESET要求を待つ。
-4. ESP32のシリアルモニタを115200bpsで開く。`begin=1`で全ToFとMPU6050の初期化成功。
+4. ESP32のシリアルモニタを115200bpsで開く。`begin=1`で全ToF・IR割り込み監視・MPU6050の初期化成功。
 5. `p`でCSVの巡回表示を開始/停止する。`c`で机面校正。失敗時は原因を直してから`r`で全再初期化。
 
 | コマンド | 動作 |
@@ -74,7 +126,7 @@ NanoとのSTEPは14回まで進めるが、1個目以外のToFは初期化しな
 | `c` | 静止した機体を机面へ置き、4個の落下防止を非同期で校正 |
 | `r` | ブロッキングの再初期化。必ずモータ電源を切った状態で行う |
 
-校正は各センサ16個の有効な新規測定を集め、中央値を使う。
+全数モードの校正は各センサ16個の有効な新規測定を集め、中央値を使う。
 基準距離の範囲は10〜300mm、各センサのサンプル最大最小差が20mmを超える場合や5秒で揃わない場合は不成立とする。
 4個全部が成功するまで `calibrated` は全てfalse。机面から基準距離+25mmを超えた場合は `edgeDetected=true`。
 実機の取付高さ・机面・停止距離に応じて、これらの値は検証して調整する。
@@ -82,7 +134,7 @@ NanoとのSTEPは14回まで進めるが、1個目以外のToFは初期化しな
 CSVの内容：
 
 - `ring,番号,方向deg,距離mm,距離状態,受光有無,許可判定`
-- `edge,番号,距離mm,基準mm,状態,校正済み,端検出`（順序は前・後・左・右）
+- `edge,番号,距離mm,基準mm,状態,校正済み,端検出,risk=落下リスク`（順序は前・後・左・右）
 - `imu,状態,gyroX,gyroY,gyroZ,link=同期正常,safe=4個の端条件成立`
 
 状態は `0=NotReady / 1=Valid / 2=Invalid / 3=Stale`。
@@ -112,28 +164,42 @@ void loop() {
 
 - `updateSensors()` は継続して呼ぶ。REQ/ACKは非ブロッキング、IRのMUX整定待ちも非ブロッキング。
 - ToFは結果準備を1回確認してから結果を読む。測距完了待ちループは使わない。I2Cには1転送5msのタイムアウトがあり、I2C自体の実行時間はゼロではない。
-- 1回にToFを1個処理し、落下防止2回に対し外周1回の比率で巡回する。MPU6050は20ms周期を目安に新規データだけ読む。
+- 1回にToFを1個またはIMUだけ処理する。ToFは落下防止2回に対し外周1回の比率で巡回し、MPU6050は20ms周期を目安に割り込ませて新規データだけ読む。ToFとIMUのタイムアウト上限を同じ呼び出しに積み重ねない。
 - 取得の状態・時刻は各要素ごと。getterはI2C通信や状態リセットを行わない。
-- 有効期限は外周300ms、落下防止150ms、IMU100ms、IR100ms。古い値はgetterでStaleへ変換する。
+- 有効期限は外周300ms、落下防止150ms、IMU100ms、IR400ms。古い値はgetterでStaleへ変換する。IRの期限は12ms×14方向の観測を考慮した値で、全数の実測更新周期を確認する。
 - MPU6050は±2g、±250deg/sで取得。加速度はmm/s²（重力を含む基板座標）、角速度はdeg/s、温度は℃。姿勢・yaw・XY積分や重力除去は行っていない。
 - 初期化に失敗したIMUはInvalidのまま。ToFとNanoが初期化できた場合はそれらの取得を続けるが、`beginSensors()`はfalseを返す。復帰には`r`相当の明示再初期化が必要。
+- IR割り込み初期化に失敗した場合はIRをInvalidのままにし、`beginSensors()`はfalseを返す。未初期化でGPIOを監視しない。IR自体はNano故障時も独立して観測を続ける。
 - 同期故障、予期しないACK、`updateSensors()`の呼び出し間隔が25msを超えた場合は故障を保持し、ToF/IMUをInvalid、机面校正を未成立にする。自動走行再開はしない。
 - Nanoのリセット後は以前のアドレスが消えるため、RESET→全18個のアドレス割り当てからやり直す。STEPだけを再送して起動台数を推測しない。
 - `allEdgesSafe()`はモータ出力を変更しない。走行コードはこの結果と同期状態を確認し、モータモジュールへ停止指令を出す必要がある。
+- `edgeHasFallRisk(reading)`で方向ごとの危険を確認できる。この関数も経過時間を検査し、過去にコピーした値が古くなった場合は危険とする。全体の停止ラッチ・再開操作は制御側で実装する。
 
 ## 赤外線の意味と制約
 
 `carrierDetected`はKY-022のLOW出力を観測した方向で200ms保持する受光候補。
-通常の走査は1回のupdateで1方向を読み、切替後50µs以上待つ。各方向は同時観測ではない。
-短いパルスの取りこぼし・周囲光・連続キャリアに対する受信器の抑圧を実機で確認する。
+許可する送信波形は **38kHzの搬送波を500µs ON / 500µs OFFで繰り返す、周期1msの信号**。
+KY-022は38kHz信号をデジタル列へ変換する受信器であり、GPIOで38kHzそのものを数える方式にはしない（[KY-022資料](https://www.sensorkit.joy-it.net/en/sensors/ky-022)）。
+CD74HC4067は1チャンネルを12ms以上固定し、切替後50µsを除いてSIGの変化をGPIO割り込みで記録する。
+I²C処理中も記録し、`updateSensors()`で最大64件のキャプチャを処理する。キャプチャが溢れた場合はその観測をInvalidにし、許可を取り消す。
+LOW/HIGHがそれぞれ350〜650µs、合計周期が900〜1100µsの組を6周期連続で確認すると、その方向の`authorizedDetected`をtrueにする。最後の一致から400ms保持する。
+単なるLOW活動、一定のLOW/HIGH、短いノイズ、別の周期だけでは許可しない。同じ波形を生成する他の送信源を区別するID認証ではない。
+14方向の一巡は最短で約168ms＋処理時間で、各方向は同時観測ではない。ブレスレットは巡回中も送信を繰り返す。
+複数方向で一致したときは、それぞれの要素が保持期間中trueとなる。送信停止後は保持期間内に取り消され、監視停止で400msを超えるとStaleになって許可を返さない。
+周囲光・パルス取りこぼし・受信器の抑圧・IRQ遅延を実機で確認する。指定波形の実機許可判定はまだ確認していない。
 信号のない正常な観測と、受信器の故障・断線をハードウェアだけで区別できる保証はない。
 
-送信側の許可パターンがまだ決まっていないため、`authorizedDetected`は既定でfalse。
-チームとして「KY-022の受光をすべて許可として扱う」と決める場合だけ、`Team6SensorConfig.h`の`AcceptCarrierAsAuthorization`をtrueにする。
-これは固有ID認証ではない。特定IDを判定する場合は別途デコードと送信方式を実装する。
+現在の配線では2個用確認スケッチで試験する。`ir=1`は受光候補、`auth=1`が指定波形への一致。
+`irraw,sensor=0/1,lowUs=...,highUs=...,cycles=...,overflow=...` で最後のLOW/HIGH幅、連続一致周期数（最大6）、キャプチャ溢れを確認できる。
+この診断値は最後の観測履歴であり、許可判定には`InfraredReading.status`と`authorizedDetected`を使う。
+実機波形の幅が範囲外なら、まず送信側が500µs ON/OFFになっているか確認し、受信波形を記録してから許容幅を調整する。
 
 ## ソフトウェア試験
 
 `tests/sync_protocol_test.cpp`は標準C++の実行ファイルとしてビルドし、同じMaster/Slaveを接続したシミュレーションを実行する。
 対象は起動前STEP拒否、14台の列挙、上限での生存確認、Nanoリセットと再同期、REQ/ACK切断、LOW固着、不正幅パルス、時刻周回。
 電圧、端子切替の波形、IRQ遅延、モータノイズ、センサ測距は実機確認が必要。
+
+`sensor_policy_test.cpp`は測距境界・落下リスク・古いデータ・時刻周回・波形の周期/デューティ/ノイズを試験する。
+`sensor_acquisition_test.cpp`は実装本体を模擬I²C/GPIOへ接続し、18アドレス、全4個の校正、校正失敗/時間切れ、無効測距、IR複数方向/別周期、キャプチャ溢れ、初期化前、監視初期化失敗、getterのI/Oなしを確認する。
+Visual Studio Developer PowerShellで `./tests/run-native-tests.ps1` を実行できる。詳細は [tests](../tests/README.md) を参照。

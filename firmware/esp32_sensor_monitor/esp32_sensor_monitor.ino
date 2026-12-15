@@ -36,7 +36,7 @@ void loop() {
       Serial.printf("ring,%u,%.1f,%u,%u,%u,%u\n", row, d.directionDeg, d.distanceMm, unsigned(d.status), ir.carrierDetected, ir.authorizedDetected);
     } else if (row < 18) {
       const auto e = Team6::getEdgeReadings()[row - 14];
-      Serial.printf("edge,%u,%u,%u,%u,%u,%u\n", row - 14, e.distanceMm, e.baselineMm, unsigned(e.status), e.calibrated, e.edgeDetected);
+      Serial.printf("edge,%u,%u,%u,%u,%u,%u,risk=%u\n", row - 14, e.distanceMm, e.baselineMm, unsigned(e.status), e.calibrated, e.edgeDetected, Team6::edgeHasFallRisk(e));
     } else {
       const auto m = Team6::getImuReading();
       Serial.printf("imu,%u,%.1f,%.1f,%.1f,link=%u,safe=%u\n", unsigned(m.status), m.angularVelocityDps[0], m.angularVelocityDps[1], m.angularVelocityDps[2], Team6::sensorLinkHealthy(), Team6::allEdgesSafe());

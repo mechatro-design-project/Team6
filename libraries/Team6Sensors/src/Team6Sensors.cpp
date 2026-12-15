@@ -3,6 +3,8 @@
 #include "Team6Pins.h"
 #include "Team6Sync.h"
 #include "Team6SensorConfig.h"
+#include "Team6SensorPolicy.h"
+#include "Team6Infrared.h"
 #include <Arduino.h>
 #include <Wire.h>
 #include <VL53L0X.h>
@@ -11,10 +13,9 @@
 
 namespace Team6 {
 namespace {
-constexpr uint32_t RingStaleMs = 300, EdgeStaleMs = 150, ImuStaleMs = 100;
-constexpr uint32_t IrStaleMs = 100, IrHoldMs = 200;
-constexpr uint16_t EdgeMarginMm = 25, CalibrationMinMm = 10, CalibrationMaxMm = 300;
-constexpr uint8_t Samples = 16;
+using namespace SensorConfig;
+constexpr uint8_t Samples = CalibrationSamples;
+static_assert(Samples >= 2 && Samples % 2 == 0, "Calibration requires an even sample count");
 constexpr uint8_t ImuAddress = 0x68;
 VL53L0X tof[18];
 DistanceReadings distance;
@@ -22,17 +23,35 @@ EdgeReadings edge;
 InfraredReadings infrared;
 ImuReading imu;
 std::array<TofDiagnostic, 18> tofDiagnostic;
+std::array<InfraredDiagnostic, 14> irDiagnostic;
 Team6Sync::Master link;
 bool running = false, fault = true, calibrating = false, imuStarted = false;
-bool singleSensorBench = false;
+uint8_t benchSensorCount = 0; // 0 = full robot; 1 or 2 = bench subset
+bool benchFrontEdge = false;
+bool irStarted = false;
+bool irIsrAttached = false;
 const char* error = "not initialized";
 uint32_t lastService = 0, lastHeartbeat = 0, lastImu = 0, calibrationStart = 0;
 uint8_t scanPhase = 0, edgeIndex = 0, ringIndex = 0, irIndex = 0;
 uint32_t irSelectedAt = 0;
 uint32_t irLastHit[14]{};
 bool irSeen[14]{};
+uint32_t irAuthorizedAt[14]{};
+bool irAuthorizedSeen[14]{};
+struct IrEdge { uint32_t atUs; bool high; };
+constexpr uint8_t IrBufferSize = 64;
+IrEdge irEdges[IrBufferSize];
+uint8_t irEdgeCount = 0;
+bool irOverflow = false, irCapturing = false, irWindowOverflow = false;
+portMUX_TYPE irMux = portMUX_INITIALIZER_UNLOCKED;
+InfraredPatternMatcher irMatcher;
 uint16_t calibration[4][Samples]{};
 uint8_t sampleCount[4]{};
+
+bool tofEnabled(uint8_t i) {
+  return !benchSensorCount || i < benchSensorCount || (benchFrontEdge && i == 14);
+}
+uint8_t calibrationEdgeCount() { return benchFrontEdge ? 1 : 4; }
 
 void holdLow(uint8_t pin) {
   gpio_set_level(static_cast<gpio_num_t>(pin), 0);
@@ -71,7 +90,7 @@ bool readBytes(uint8_t address, uint8_t reg, uint8_t* bytes, uint8_t count) {
   Wire.beginTransmission(address); Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;
   if (Wire.requestFrom(address, count) != count) return false;
-  for (uint8_t i = 0; i < count; ++i) bytes[i] = Wire.read();
+  for (uint8_t i = 0; i < count; ++i) bytes[i] = static_cast<uint8_t>(Wire.read());
   return true;
 }
 bool writeByte(uint8_t reg, uint8_t value) {
@@ -88,23 +107,73 @@ bool initializeImu() {
          writeByte(0x1B, 0) && writeByte(0x1C, 0) &&
          writeByte(0x37, 0x20) && writeByte(0x38, 1); // latched data-ready INT
 }
+void onIrEdge(void*) {
+  portENTER_CRITICAL_ISR(&irMux);
+  const uint32_t atUs = micros();
+  const bool high = digitalRead(Team6Pins::IrSignal) == HIGH;
+  if (irCapturing && uint32_t(atUs - irSelectedAt) >= IrSettleUs) {
+    if (irEdgeCount < IrBufferSize) irEdges[irEdgeCount++] = {atUs, high};
+    else irOverflow = true;
+  }
+  portEXIT_CRITICAL_ISR(&irMux);
+}
 void selectIr(uint8_t channel) {
+  portENTER_CRITICAL(&irMux);
+  irCapturing = false;
   for (uint8_t b = 0; b < 4; ++b) digitalWrite(Team6Pins::IrSelect[b], (channel >> b) & 1);
   irSelectedAt = micros();
+  irEdgeCount = 0; irOverflow = false;
+  irCapturing = irStarted;
+  portEXIT_CRITICAL(&irMux);
+  irWindowOverflow = false; irMatcher.reset();
+}
+bool initializeIr() {
+  const auto pin = static_cast<gpio_num_t>(Team6Pins::IrSignal);
+  const auto installed = gpio_install_isr_service(0);
+  if (installed != ESP_OK && installed != ESP_ERR_INVALID_STATE) return false;
+  if (gpio_set_intr_type(pin, GPIO_INTR_ANYEDGE) != ESP_OK) return false;
+  if (gpio_isr_handler_add(pin, onIrEdge, nullptr) != ESP_OK) return false;
+  irIsrAttached = true;
+  return true;
 }
 void pollIr(uint32_t now) {
-  if (uint32_t(micros() - irSelectedAt) < 50) return; // settle without blocking
+  if (!irStarted || uint32_t(micros() - irSelectedAt) < IrSettleUs) return;
+  IrEdge pending[IrBufferSize];
+  portENTER_CRITICAL(&irMux);
+  const uint8_t count = irEdgeCount;
+  for (uint8_t i = 0; i < count; ++i) pending[i] = irEdges[i];
+  irEdgeCount = 0;
+  irWindowOverflow = irWindowOverflow || irOverflow;
+  irOverflow = false;
+  portEXIT_CRITICAL(&irMux);
+  const uint32_t nowUs = micros();
+  now = millis();
+  for (uint8_t i = 0; i < count; ++i) {
+    if (!pending[i].high) { irLastHit[irIndex] = now - (nowUs - pending[i].atUs) / 1000; irSeen[irIndex] = true; }
+    if (!irWindowOverflow) irMatcher.onEdge(pending[i].high, pending[i].atUs);
+  }
   auto& r = infrared[irIndex];
   if (digitalRead(Team6Pins::IrSignal) == LOW) { irLastHit[irIndex] = now; irSeen[irIndex] = true; }
-  r.carrierDetected = irSeen[irIndex] && uint32_t(now - irLastHit[irIndex]) <= IrHoldMs;
-  r.authorizedDetected = AcceptCarrierAsAuthorization && r.carrierDetected;
-  r.sampledAtMs = now; r.status = DataStatus::Valid;
-  irIndex = singleSensorBench ? 0 : (irIndex + 1) % 14;
-  selectIr(irIndex);
+  if (!irWindowOverflow && irMatcher.matched()) {
+    irAuthorizedAt[irIndex] = now - (nowUs - irMatcher.matchedAtUs()) / 1000;
+    irAuthorizedSeen[irIndex] = true;
+  }
+  if (irWindowOverflow) irAuthorizedSeen[irIndex] = false;
+  r.carrierDetected = SensorPolicy::carrierActive(irSeen[irIndex], irLastHit[irIndex], now);
+  r.authorizedDetected = irAuthorizedSeen[irIndex] && uint32_t(now - irAuthorizedAt[irIndex]) <= IrAuthorizationHoldMs;
+  r.sampledAtMs = now; r.status = irWindowOverflow ? DataStatus::Invalid : DataStatus::Valid;
+  auto& diag = irDiagnostic[irIndex];
+  diag.lowUs = irMatcher.lowWidthUs(); diag.highUs = irMatcher.highWidthUs();
+  diag.consecutiveCycles = irMatcher.consecutiveCycles();
+  diag.captureOverflow = irWindowOverflow; diag.sampledAtMs = now;
+  if (uint32_t(nowUs - irSelectedAt) >= IrChannelWindowUs) {
+    irIndex = (irIndex + 1) % (benchSensorCount ? benchSensorCount : 14);
+    selectIr(irIndex);
+  }
 }
 int16_t signed16(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
 void pollImu(uint32_t now) {
-  if (!imuStarted || uint32_t(now - lastImu) < 20) return;
+  if (!imuStarted || uint32_t(now - lastImu) < ImuPeriodMs) return;
   lastImu = now;
   uint8_t status = 0, data[14];
   if (!readBytes(ImuAddress, 0x3A, &status, 1)) { imu.status = DataStatus::Invalid; return; }
@@ -118,16 +187,17 @@ void pollImu(uint32_t now) {
   imu.sampledAtMs = millis(); imu.status = DataStatus::Valid;
 }
 void finishCalibration() {
-  for (uint8_t i = 0; i < 4; ++i) if (sampleCount[i] != Samples) return;
+  const uint8_t count = calibrationEdgeCount();
+  for (uint8_t i = 0; i < count; ++i) if (sampleCount[i] != Samples) return;
   uint16_t baseline[4];
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = 0; i < count; ++i) {
     std::sort(calibration[i], calibration[i] + Samples);
-    baseline[i] = (uint32_t(calibration[i][7]) + calibration[i][8]) / 2;
-    if (calibration[i][Samples - 1] - calibration[i][0] > 20) {
+    baseline[i] = (uint32_t(calibration[i][Samples / 2 - 1]) + calibration[i][Samples / 2]) / 2;
+    if (calibration[i][Samples - 1] - calibration[i][0] > CalibrationSpreadMm) {
       calibrating = false; error = "edge calibration unstable"; return;
     }
   }
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = 0; i < count; ++i) {
     edge[i].baselineMm = baseline[i]; edge[i].calibrated = true;
     edge[i].edgeDetected = edge[i].distanceMm > baseline[i] + EdgeMarginMm;
   }
@@ -155,7 +225,7 @@ void pollTof(uint8_t i) {
     diag.resultAtMs = millis();
   }
   // ST's internal range status 11 corresponds to a valid range result.
-  ok = ok && ((block[0] & 0x78) >> 3) == 11 && mm >= 10 && mm <= 2000;
+  ok = ok && SensorPolicy::validTof((block[0] & 0x78) >> 3, mm);
   if (connected && (ready & 7)) {
     Wire.beginTransmission(address); Wire.write(0x0B); Wire.write(1);
     if (Wire.endTransmission() != 0) { ok = false; diag.lastIoOk = false; }
@@ -178,23 +248,28 @@ void pollTof(uint8_t i) {
     } else r.status = DataStatus::Invalid;
   }
 }
-template<class T> T fresh(T copy, uint32_t limit) {
-  if (copy.status == DataStatus::Valid && uint32_t(millis() - copy.sampledAtMs) > limit)
-    copy.status = DataStatus::Stale;
-  return copy;
-}
 }
 
 bool beginSensors(SensorLayout layout) {
-  singleSensorBench = layout == SensorLayout::SingleSensorBench;
-  running = false; fault = true; calibrating = false; imuStarted = false;
-  distance = {}; edge = {}; infrared = {}; imu = {}; tofDiagnostic = {};
-  for (uint8_t i = 0; i < 14; ++i) {
-    distance[i].directionDeg = infrared[i].directionDeg = i * 360.0f / 14;
-    irSeen[i] = false;
+  portENTER_CRITICAL(&irMux);
+  irCapturing = false;
+  portEXIT_CRITICAL(&irMux);
+  if (irIsrAttached) {
+    gpio_isr_handler_remove(static_cast<gpio_num_t>(Team6Pins::IrSignal));
+    irIsrAttached = false;
   }
-  const float edgeAngles[4] = {0, 180, 270, 90};
-  for (uint8_t i = 0; i < 4; ++i) { edge[i].directionDeg = edgeAngles[i]; holdLow(Team6Pins::EdgeXshut[i]); }
+  benchFrontEdge = layout == SensorLayout::DualSensorFrontBench;
+  benchSensorCount = layout == SensorLayout::SingleSensorBench ? 1 :
+                     (layout == SensorLayout::DualSensorBench || benchFrontEdge) ? 2 : 0;
+  running = false; fault = true; calibrating = false; imuStarted = false; irStarted = false;
+  distance = {}; edge = {}; infrared = {}; imu = {}; tofDiagnostic = {}; irDiagnostic = {};
+  for (uint8_t i = 0; i < 14; ++i) {
+    distance[i].directionDeg = DistanceDirectionsDeg[i];
+    infrared[i].directionDeg = InfraredDirectionsDeg[i];
+    irSeen[i] = false;
+    irAuthorizedSeen[i] = false;
+  }
+  for (uint8_t i = 0; i < 4; ++i) { edge[i].directionDeg = EdgeDirectionsDeg[i]; holdLow(Team6Pins::EdgeXshut[i]); }
   // OD HIGH is release, not driven HIGH. Pull-up is on ESP32's 3.3V rail.
   gpio_set_level(static_cast<gpio_num_t>(Team6Pins::Request), 1);
   gpio_set_direction(static_cast<gpio_num_t>(Team6Pins::Request), GPIO_MODE_INPUT_OUTPUT_OD);
@@ -203,6 +278,8 @@ bool beginSensors(SensorLayout layout) {
   for (uint8_t pin : Team6Pins::IrSelect) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
   pinMode(Team6Pins::IrSignal, INPUT_PULLUP);
   pinMode(Team6Pins::ImuInt, INPUT); // latch is cleared by INT_STATUS polling
+  irStarted = initializeIr();
+  if (!irStarted) for (auto& r : infrared) r.status = DataStatus::Invalid;
   irIndex = 0; selectIr(0);
   bool resetOk = false;
   for (uint8_t attempt = 0; attempt < 6 && !resetOk; ++attempt) {
@@ -212,39 +289,44 @@ bool beginSensors(SensorLayout layout) {
   }
   if (!resetOk) { latchFault("Nano RESET/ACK failed"); return false; }
   Wire.end();
-  if (!Wire.begin(Team6Pins::Sda, Team6Pins::Scl, 100000)) { latchFault("I2C begin failed"); return false; }
-  Wire.setTimeOut(5);
+  if (!Wire.begin(Team6Pins::Sda, Team6Pins::Scl, I2cClockHz)) { latchFault("I2C begin failed"); return false; }
+  Wire.setTimeOut(I2cTimeoutMs);
   for (uint8_t i = 0; i < 18; ++i) {
     // Advance all 14 Nano slots even on the bench: subsequent STEP requests
     // must be heartbeats, not releases of another physical sensor.
     if (i < 14) {
       if (!command(false)) { latchFault("Nano STEP/ACK failed"); return false; }
-    } else if (!singleSensorBench) releasePin(Team6Pins::EdgeXshut[i - 14]);
-    if (singleSensorBench && i != 0) {
-      // Never release the four downward sensors; only Nano's unused outputs
-      // are advanced. Reject an unexpected second sensor at default address.
+    } else if (tofEnabled(i)) releasePin(Team6Pins::EdgeXshut[i - 14]);
+    if (!tofEnabled(i)) {
+      // Advance unused Nano outputs, but leave unused ESP32 XSHUT pins LOW.
+      // Assigned sensors can have sparse indices (0, 1, 14).
       delay(10);
-      if (probe(0x29) || !probe(0x30)) { latchFault("bench mode: unexpected/missing ToF"); return false; }
+      if (probe(0x29)) { latchFault("bench mode: unexpected ToF"); return false; }
+      for (uint8_t j = 0; j < i; ++j)
+        if (tofEnabled(j) && !probe(0x30 + j)) { latchFault("bench mode: missing ToF"); return false; }
       continue;
     }
     delay(10);
     tof[i] = VL53L0X(); // restore object's default address after physical reset
-    tof[i].setTimeout(100);
+    tof[i].setTimeout(TofTimeoutMs);
     if (!tof[i].init()) { latchFault("ToF initialization failed"); return false; }
     tof[i].setAddress(0x30 + i);
     if (!probe(0x30 + i) || probe(0x29)) { latchFault("ToF address assignment failed"); return false; }
-    if (!tof[i].setMeasurementTimingBudget(20000)) { latchFault("ToF timing budget failed"); return false; }
-    tof[i].startContinuous(30);
+    if (!tof[i].setMeasurementTimingBudget(TofTimingBudgetUs)) { latchFault("ToF timing budget failed"); return false; }
+    tof[i].startContinuous(TofPeriodMs);
     // Already assigned sensors must remain at their addresses after each STEP.
-    for (uint8_t j = 0; j <= i; ++j) if (!probe(0x30 + j)) { latchFault("ToF lost during assignment"); return false; }
+    for (uint8_t j = 0; j <= i; ++j)
+      if (tofEnabled(j) && !probe(0x30 + j)) { latchFault("ToF lost during assignment"); return false; }
   }
   imuStarted = initializeImu();
   if (!imuStarted) imu.status = DataStatus::Invalid;
+  irIndex = 0; selectIr(0); // discard capture accumulated during blocking startup
   lastService = lastHeartbeat = millis(); lastImu = 0;
   scanPhase = edgeIndex = ringIndex = 0;
   fault = false; running = true;
-  error = imuStarted ? "none" : "MPU6050 initialization failed";
-  return imuStarted;
+  error = !irStarted ? "IR interrupt initialization failed" :
+          !imuStarted ? "MPU6050 initialization failed" : "none";
+  return imuStarted && irStarted;
 }
 
 void updateSensors() {
@@ -262,38 +344,53 @@ void updateSensors() {
     if (!link.start(false, now, ackHigh())) { latchFault("Nano unexpected ACK"); return; }
     driveRequest();
   }
-  // Two edge samples for each ring sample: prioritize all four downward sensors.
-  if (singleSensorBench) pollTof(0);
-  else if (scanPhase++ % 3 != 2) { pollTof(14 + edgeIndex); edgeIndex = (edgeIndex + 1) % 4; }
-  else { pollTof(ringIndex); ringIndex = (ringIndex + 1) % 14; }
-  tickLink(); // keep handshake serviced between bounded I2C work
-  if (link.state == Team6Sync::Master::Failed) { latchFault("Nano link fault"); return; }
-  pollImu(now);
-  if (calibrating && uint32_t(now - calibrationStart) > 5000) {
+  if (calibrating && uint32_t(now - calibrationStart) > CalibrationTimeoutMs) {
     calibrating = false; error = "edge calibration timeout";
   }
+  // Do not combine ToF and IMU timeout budgets in one update. At most one
+  // device poll per call (ToF <=5 Wire calls, IMU <=4, each bounded by 5ms).
+  if (imuStarted && uint32_t(now - lastImu) >= ImuPeriodMs) pollImu(now);
+  else if (benchFrontEdge && scanPhase++ % 3 != 2) pollTof(14);
+  else if (benchSensorCount) { pollTof(ringIndex); ringIndex = (ringIndex + 1) % benchSensorCount; }
+  // Two edge samples for each ring sample: prioritize all four downward sensors.
+  else if (scanPhase++ % 3 != 2) { pollTof(14 + edgeIndex); edgeIndex = (edgeIndex + 1) % 4; }
+  else { pollTof(ringIndex); ringIndex = (ringIndex + 1) % 14; }
+  if (uint32_t(millis() - now) > Team6Sync::MaximumServiceGapMs) {
+    latchFault("sensor I/O service gap >25ms"); return;
+  }
+  tickLink(); // keep handshake serviced between bounded I2C work
+  if (link.state == Team6Sync::Master::Failed) { latchFault("Nano link fault"); return; }
+  pollIr(millis()); // drain interrupt capture after bounded I2C work
 }
-DistanceReadings getDistanceReadings() { auto out = distance; for (auto& r : out) r = fresh(r, RingStaleMs); return out; }
-EdgeReadings getEdgeReadings() { auto out = edge; for (auto& r : out) r = fresh(r, EdgeStaleMs); return out; }
+DistanceReadings getDistanceReadings() { auto out = distance; const auto now = millis(); for (auto& r : out) r = SensorPolicy::fresh(r, now, RingStaleMs); return out; }
+EdgeReadings getEdgeReadings() { auto out = edge; const auto now = millis(); for (auto& r : out) r = SensorPolicy::fresh(r, now, EdgeStaleMs); return out; }
+bool edgeHasFallRisk(const EdgeReading& reading) {
+  return SensorPolicy::fallRisk(SensorPolicy::fresh(reading, millis(), EdgeStaleMs));
+}
 InfraredReadings getInfraredReadings() {
   auto out = infrared;
+  const auto now = millis();
   for (uint8_t i = 0; i < 14; ++i) {
-    out[i] = fresh(out[i], IrStaleMs);
-    out[i].carrierDetected = out[i].status == DataStatus::Valid && irSeen[i] && uint32_t(millis() - irLastHit[i]) <= IrHoldMs;
-    out[i].authorizedDetected = AcceptCarrierAsAuthorization && out[i].carrierDetected;
+    out[i] = SensorPolicy::fresh(out[i], now, IrStaleMs);
+    out[i].carrierDetected = out[i].status == DataStatus::Valid && SensorPolicy::carrierActive(irSeen[i], irLastHit[i], now);
+    out[i].authorizedDetected = out[i].status == DataStatus::Valid && irAuthorizedSeen[i] &&
+                              uint32_t(now - irAuthorizedAt[i]) <= IrAuthorizationHoldMs;
   }
   return out;
 }
-ImuReading getImuReading() { return fresh(imu, ImuStaleMs); }
+ImuReading getImuReading() { return SensorPolicy::fresh(imu, millis(), ImuStaleMs); }
 TofDiagnostic getTofDiagnostic(uint8_t index) {
   return index < tofDiagnostic.size() ? tofDiagnostic[index] : TofDiagnostic{};
+}
+InfraredDiagnostic getInfraredDiagnostic(uint8_t index) {
+  return index < irDiagnostic.size() ? irDiagnostic[index] : InfraredDiagnostic{};
 }
 bool sensorLinkHealthy() {
   return running && !fault && link.state != Team6Sync::Master::Failed &&
          uint32_t(millis() - lastService) <= Team6Sync::MaximumServiceGapMs;
 }
 bool startEdgeCalibration() {
-  if (singleSensorBench) { error = "bench mode: no downward sensors"; return false; }
+  if (benchSensorCount && !benchFrontEdge) { error = "bench mode: no downward sensors"; return false; }
   if (!sensorLinkHealthy() || calibrating) return false;
   for (auto& r : edge) r.calibrated = false;
   for (auto& n : sampleCount) n = 0;
@@ -301,9 +398,9 @@ bool startEdgeCalibration() {
 }
 bool edgeCalibrationActive() { return calibrating; }
 bool allEdgesSafe() {
-  if (singleSensorBench || !sensorLinkHealthy() || calibrating) return false;
+  if (benchSensorCount || !sensorLinkHealthy() || calibrating) return false;
   for (const auto& r : getEdgeReadings())
-    if (r.status != DataStatus::Valid || !r.calibrated || r.edgeDetected) return false;
+    if (SensorPolicy::fallRisk(r)) return false;
   return true;
 }
 const char* lastSensorError() { return error; }
