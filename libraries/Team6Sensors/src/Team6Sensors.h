@@ -6,6 +6,7 @@
 namespace Team6 {
 constexpr std::size_t DISTANCE_SENSOR_COUNT = 14, EDGE_SENSOR_COUNT = 4, IR_SENSOR_COUNT = 14;
 enum class DataStatus : uint8_t { NotReady, Valid, Invalid, Stale };
+enum class SensorLayout : uint8_t { FullRobot, SingleSensorBench };
 struct DistanceReading {
   float directionDeg = 0;
   uint16_t distanceMm = 0;
@@ -38,7 +39,9 @@ using EdgeReadings = std::array<EdgeReading, EDGE_SENSOR_COUNT>;
 using InfraredReadings = std::array<InfraredReading, IR_SENSOR_COUNT>;
 
 // Blocking startup only: motor power must be disconnected / driving inhibited.
-bool beginSensors();
+// Bench: ONLY ToF 0 on Nano D2, KY-022 on MUX C0, and MPU6050.
+// Other Nano XSHUT pins must be disconnected from sensors in this mode.
+bool beginSensors(SensorLayout layout = SensorLayout::FullRobot);
 void updateSensors(); // call continuously; no delay/serial printing in the acquisition loop
 DistanceReadings getDistanceReadings();
 EdgeReadings getEdgeReadings();

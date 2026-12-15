@@ -38,6 +38,25 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc --libraries librari
 
 ## 初回試験
 
+### 各センサ1個だけをつないだ場合
+
+ToFのXSHUTをNano D2、KY-022をMUX C0、GY-521を0x68でつないだ構成では、
+`esp32_single_sensor_check/esp32_single_sensor_check.ino` をESP32へ書き込む。
+Nanoは既存の `nano_xshut.ino` のまま。共有ライブラリは単体モード対応版へ更新する。
+
+このスケッチは `beginSensors(SensorLayout::SingleSensorBench)` を使い、ToF0とIR C0だけを取得する。
+落下防止4個のXSHUTはLOWのままにし、机面校正は拒否、`allEdgesSafe()`は常にfalseとする。
+NanoとのSTEPは14回まで進めるが、1個目以外のToFは初期化しない。これは既存Nanoファームで通常時のSTEPを生存確認として扱うため。
+**Nano D3〜D12/A0〜A2には他のToFを接続しない。** 未接続XSHUTの解除中に別のToFが見つかる、またはToF0が消える場合は失敗扱いにする。
+起動後のToFアドレスは `0x30`。
+
+シリアル115200bpsで自動表示される。`r`で再試行できる。
+物体を近づけて距離mmが変わるか、GY-521を傾けて加速度や角速度が変わるか、IR送信器を向けて`ir=1`になるかを確認する。
+`status=1`が有効値、`link=1`がNano同期正常。`edgeSafe=0`はこのモードでは正常な制限。
+赤外線送信器なしではIR機能の受光確認はできない。通常の可視光だけで判定しない。
+
+### 全18個をつないだ場合
+
 1. モータ電源を外す。GY-521やToF基板の電源・信号電圧は配線文書に従って確認する。
 2. 両ボードへ書き込み、USBと機体側電源の逆流・未給電側への信号給電を避けて接続する。
 3. Nanoにはシリアルコマンドを送らない。外周14個を停止させ、ESP32のRESET要求を待つ。

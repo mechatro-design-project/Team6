@@ -23,6 +23,7 @@ InfraredReadings infrared;
 ImuReading imu;
 Team6Sync::Master link;
 bool running = false, fault = true, calibrating = false, imuStarted = false;
+bool singleSensorBench = false;
 const char* error = "not initialized";
 uint32_t lastService = 0, lastHeartbeat = 0, lastImu = 0, calibrationStart = 0;
 uint8_t scanPhase = 0, edgeIndex = 0, ringIndex = 0, irIndex = 0;
@@ -97,7 +98,7 @@ void pollIr(uint32_t now) {
   r.carrierDetected = irSeen[irIndex] && uint32_t(now - irLastHit[irIndex]) <= IrHoldMs;
   r.authorizedDetected = AcceptCarrierAsAuthorization && r.carrierDetected;
   r.sampledAtMs = now; r.status = DataStatus::Valid;
-  irIndex = (irIndex + 1) % 14;
+  irIndex = singleSensorBench ? 0 : (irIndex + 1) % 14;
   selectIr(irIndex);
 }
 int16_t signed16(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
@@ -172,7 +173,8 @@ template<class T> T fresh(T copy, uint32_t limit) {
 }
 }
 
-bool beginSensors() {
+bool beginSensors(SensorLayout layout) {
+  singleSensorBench = layout == SensorLayout::SingleSensorBench;
   running = false; fault = true; calibrating = false; imuStarted = false;
   distance = {}; edge = {}; infrared = {}; imu = {};
   for (uint8_t i = 0; i < 14; ++i) {
@@ -201,9 +203,18 @@ bool beginSensors() {
   if (!Wire.begin(Team6Pins::Sda, Team6Pins::Scl, 100000)) { latchFault("I2C begin failed"); return false; }
   Wire.setTimeOut(5);
   for (uint8_t i = 0; i < 18; ++i) {
+    // Advance all 14 Nano slots even on the bench: subsequent STEP requests
+    // must be heartbeats, not releases of another physical sensor.
     if (i < 14) {
       if (!command(false)) { latchFault("Nano STEP/ACK failed"); return false; }
-    } else releasePin(Team6Pins::EdgeXshut[i - 14]);
+    } else if (!singleSensorBench) releasePin(Team6Pins::EdgeXshut[i - 14]);
+    if (singleSensorBench && i != 0) {
+      // Never release the four downward sensors; only Nano's unused outputs
+      // are advanced. Reject an unexpected second sensor at default address.
+      delay(10);
+      if (probe(0x29) || !probe(0x30)) { latchFault("bench mode: unexpected/missing ToF"); return false; }
+      continue;
+    }
     delay(10);
     tof[i] = VL53L0X(); // restore object's default address after physical reset
     tof[i].setTimeout(100);
@@ -240,7 +251,8 @@ void updateSensors() {
     driveRequest();
   }
   // Two edge samples for each ring sample: prioritize all four downward sensors.
-  if (scanPhase++ % 3 != 2) { pollTof(14 + edgeIndex); edgeIndex = (edgeIndex + 1) % 4; }
+  if (singleSensorBench) pollTof(0);
+  else if (scanPhase++ % 3 != 2) { pollTof(14 + edgeIndex); edgeIndex = (edgeIndex + 1) % 4; }
   else { pollTof(ringIndex); ringIndex = (ringIndex + 1) % 14; }
   tickLink(); // keep handshake serviced between bounded I2C work
   if (link.state == Team6Sync::Master::Failed) { latchFault("Nano link fault"); return; }
@@ -266,6 +278,7 @@ bool sensorLinkHealthy() {
          uint32_t(millis() - lastService) <= Team6Sync::MaximumServiceGapMs;
 }
 bool startEdgeCalibration() {
+  if (singleSensorBench) { error = "bench mode: no downward sensors"; return false; }
   if (!sensorLinkHealthy() || calibrating) return false;
   for (auto& r : edge) r.calibrated = false;
   for (auto& n : sampleCount) n = 0;
@@ -273,7 +286,7 @@ bool startEdgeCalibration() {
 }
 bool edgeCalibrationActive() { return calibrating; }
 bool allEdgesSafe() {
-  if (!sensorLinkHealthy() || calibrating) return false;
+  if (singleSensorBench || !sensorLinkHealthy() || calibrating) return false;
   for (const auto& r : getEdgeReadings())
     if (r.status != DataStatus::Valid || !r.calibrated || r.edgeDetected) return false;
   return true;
