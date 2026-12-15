@@ -38,9 +38,14 @@ void loop() {
     const auto m = Team6::getImuReading();
     Serial.printf("gyro,deg/s=%.2f,%.2f,%.2f,tempC=%.1f,status=%u\n",
                   m.angularVelocityDps[0], m.angularVelocityDps[1], m.angularVelocityDps[2], m.temperatureC, unsigned(m.status));
+  } else if (outputRow == 3) {
+    const auto raw = Team6::getTofDiagnostic();
+    Serial.printf("tofraw,io=%u,ready=%u,seen=%u,rawMm=%u,code=%u,age=%lu\n",
+                  raw.lastIoOk, raw.readyBits, raw.hasResult, raw.rawMm,
+                  raw.rawDeviceStatus, (unsigned long)(millis() - raw.resultAtMs));
   } else {
     Serial.printf("error=%s,edgeSafe=%u (always 0 in bench mode)\n",
                   Team6::lastSensorError(), Team6::allEdgesSafe());
   }
-  outputRow = (outputRow + 1) % 4;
+  outputRow = (outputRow + 1) % 5;
 }

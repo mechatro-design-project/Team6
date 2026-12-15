@@ -34,6 +34,13 @@ struct ImuReading {
   DataStatus status = DataStatus::NotReady;
   uint32_t sampledAtMs = 0;
 };
+// Raw diagnostic data is NOT a usable/safe distance reading.
+struct TofDiagnostic {
+  bool lastIoOk = false, hasResult = false;
+  uint8_t readyBits = 0, rawDeviceStatus = 255;
+  uint16_t rawMm = 0;
+  uint32_t checkedAtMs = 0, resultAtMs = 0;
+};
 using DistanceReadings = std::array<DistanceReading, DISTANCE_SENSOR_COUNT>;
 using EdgeReadings = std::array<EdgeReading, EDGE_SENSOR_COUNT>;
 using InfraredReadings = std::array<InfraredReading, IR_SENSOR_COUNT>;
@@ -47,6 +54,7 @@ DistanceReadings getDistanceReadings();
 EdgeReadings getEdgeReadings();
 InfraredReadings getInfraredReadings();
 ImuReading getImuReading();
+TofDiagnostic getTofDiagnostic(uint8_t index = 0);
 bool sensorLinkHealthy();
 // Explicit, asynchronous calibration; call only on stationary, supported robot.
 bool startEdgeCalibration();

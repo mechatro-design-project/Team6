@@ -21,6 +21,7 @@ DistanceReadings distance;
 EdgeReadings edge;
 InfraredReadings infrared;
 ImuReading imu;
+std::array<TofDiagnostic, 18> tofDiagnostic;
 Team6Sync::Master link;
 bool running = false, fault = true, calibrating = false, imuStarted = false;
 bool singleSensorBench = false;
@@ -138,15 +139,26 @@ void pollTof(uint8_t i) {
   const uint8_t address = 0x30 + i;
   uint8_t ready = 0;
   const bool connected = readBytes(address, 0x13, &ready, 1);
+  auto& diag = tofDiagnostic[i];
+  diag.checkedAtMs = millis();
+  diag.lastIoOk = connected;
+  diag.readyBits = ready & 7;
   if (connected && !(ready & 7)) return;
   uint8_t block[12];
   bool ok = connected && readBytes(address, 0x14, block, 12);
+  diag.lastIoOk = ok;
   uint16_t mm = ok ? (uint16_t(block[10]) << 8) | block[11] : 0;
+  if (ok) {
+    diag.hasResult = true;
+    diag.rawMm = mm;
+    diag.rawDeviceStatus = (block[0] & 0x78) >> 3;
+    diag.resultAtMs = millis();
+  }
   // ST's internal range status 11 corresponds to a valid range result.
   ok = ok && ((block[0] & 0x78) >> 3) == 11 && mm >= 10 && mm <= 2000;
   if (connected && (ready & 7)) {
     Wire.beginTransmission(address); Wire.write(0x0B); Wire.write(1);
-    if (Wire.endTransmission() != 0) ok = false;
+    if (Wire.endTransmission() != 0) { ok = false; diag.lastIoOk = false; }
   }
   const uint32_t now = millis();
   if (i < 14) {
@@ -176,7 +188,7 @@ template<class T> T fresh(T copy, uint32_t limit) {
 bool beginSensors(SensorLayout layout) {
   singleSensorBench = layout == SensorLayout::SingleSensorBench;
   running = false; fault = true; calibrating = false; imuStarted = false;
-  distance = {}; edge = {}; infrared = {}; imu = {};
+  distance = {}; edge = {}; infrared = {}; imu = {}; tofDiagnostic = {};
   for (uint8_t i = 0; i < 14; ++i) {
     distance[i].directionDeg = infrared[i].directionDeg = i * 360.0f / 14;
     irSeen[i] = false;
@@ -273,6 +285,9 @@ InfraredReadings getInfraredReadings() {
   return out;
 }
 ImuReading getImuReading() { return fresh(imu, ImuStaleMs); }
+TofDiagnostic getTofDiagnostic(uint8_t index) {
+  return index < tofDiagnostic.size() ? tofDiagnostic[index] : TofDiagnostic{};
+}
 bool sensorLinkHealthy() {
   return running && !fault && link.state != Team6Sync::Master::Failed &&
          uint32_t(millis() - lastService) <= Team6Sync::MaximumServiceGapMs;
