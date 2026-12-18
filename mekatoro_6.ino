@@ -27,6 +27,10 @@ void latchStop(RobotMode mode, const char* reason) {
 
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  // USB output must not wait for the host while the robot is moving.
+  Serial.setTxTimeoutMs(0);
+#endif
   if (!initMotors()) {
     latchStop(MODE_FAULT, "motor initialization failed");
     return;
