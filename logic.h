@@ -1,5 +1,5 @@
 /*
- * logic.h  -  注文者判定・16方向スコアで逃げ先選択・非ブロッキング逃走・端停止/復帰
+ * logic.h  -  注文者判定・16方向スコアで逃げ先選択・非ブロッキング逃走・端停止
  */
 #pragma once
 
@@ -8,14 +8,12 @@
 #include "motion.h"
 
 RobotMode robotMode = MODE_MONITOR;
-uint32_t  modeSinceMs = 0;
 uint32_t  lastLoopMs = 0;
 uint16_t  loopPeriodMs = 0;
 
 inline void setMode(RobotMode m) {
   if (robotMode != m) {
     robotMode = m;
-    modeSinceMs = millis();
   }
 }
 
@@ -59,9 +57,9 @@ inline bool escapeActive() {
   return escCtl.phase != ESC_IDLE;
 }
 
-inline void escapeStop() {
-  stopMotors();
+inline bool escapeStop() {
   escCtl.phase = ESC_IDLE;
+  return stopMotors();
 }
 
 // ============================================================================
@@ -100,15 +98,6 @@ inline ThreatSet collectThreats() {
 // ============================================================================
 //  方向ごとの安全チェック
 // ============================================================================
-inline bool headingEdgesSafe(float headingDeg) {
-  float c = cosf(headingDeg * PI / 180.0f);
-
-  // 前後に机面があるか。斜め・真横に動く場合は両方を確認する。
-  if (c > -0.2f && !edgeSafe(0)) return false;
-  if (c <  0.2f && !edgeSafe(1)) return false;
-  return true;
-}
-
 // その方向の外周ToF（±1ch）で一番近い距離。有効値がなければ 0xFFFF。
 inline uint16_t headingClearanceMm(float headingDeg) {
   int sec = (int)lroundf(headingDeg / (360.0f / (float)RING_COUNT));
@@ -143,9 +132,6 @@ inline EscapePlan chooseEscape(const ThreatSet &th) {
 
   for (uint8_t k = 0; k < ESCAPE_DIRS; k++) {
     float h = (float)k * step;
-
-    // 端はハード制約
-    if (!headingEdgesSafe(h)) continue;
 
     // 障害物もハード制約（CLEARANCE_MM 未満は却下）
     uint16_t clr = headingClearanceMm(h);
@@ -190,64 +176,6 @@ inline EscapePlan chooseEscape(const ThreatSet &th) {
 }
 
 // ============================================================================
-//  端停止・復帰
-// ============================================================================
-inline void enterEdgeStop() {
-  escapeStop();   // 逃走シーケンスも中断する
-  if (robotMode != MODE_EDGE_STOP) {
-    setMode(MODE_EDGE_STOP);
-    Serial.println("[SAFE] 机の端を検知 -> 停止ラッチ");
-  }
-}
-
-inline void clearEdgeLatch() {
-  if (edgeSafe(0) && edgeSafe(1)) {
-    setMode(MODE_MONITOR);
-    Serial.println("[OK] 端停止ラッチを解除");
-  } else {
-    Serial.println("[NG] まだ机面が足りない。'r' で復帰を試す");
-  }
-}
-
-inline void recoverFromEdge() {
-  if (robotMode != MODE_EDGE_STOP && robotMode != MODE_STOP) {
-    Serial.println("[NG] 停止状態ではありません");
-    return;
-  }
-
-  bool f = edgeSafe(0);
-  bool b = edgeSafe(1);
-
-  if (f && b) {
-    clearEdgeLatch();
-    return;
-  }
-
-  bool ok = false;
-  if (!f && b) {
-    Serial.println("[RECOVER] 後ろへ少し下がる");
-    ok = driveBurst(false, 300);
-  } else if (!b && f) {
-    Serial.println("[RECOVER] 前へ少し出る");
-    ok = driveBurst(true, 300);
-  } else {
-    Serial.println("[NG] 前後とも端。手で移動させる");
-    return;
-  }
-
-  stopMotors();
-  readAllTof();
-
-  if (ok && edgeSafe(0) && edgeSafe(1)) {
-    setMode(MODE_MONITOR);
-    Serial.println("[OK] 復帰");
-  } else {
-    setMode(MODE_EDGE_STOP);
-    Serial.println("[NG] まだ端。停止を継続");
-  }
-}
-
-// ============================================================================
 //  逃げ動作（非ブロッキング）
 // ============================================================================
 // 逃走中に至近距離（EMERGENCY_STOP_MM 未満）の手があるか。注文者の手は除外。
@@ -285,8 +213,8 @@ inline void escapeBegin(const EscapePlan &p) {
 }
 
 // 毎ループ呼ぶ。残り時間だけモータを回し、時間が来たら次の段へ進める。
-inline void escapeStep() {
-  if (escCtl.phase == ESC_IDLE) return;
+inline bool escapeStep() {
+  if (escCtl.phase == ESC_IDLE) return true;
 
   // ループ周期の半分だけ早めに切り上げ、周期ぶんのオーバーシュートを抑える。
   uint32_t elapsed = (uint32_t)(millis() - escCtl.startMs);
@@ -294,7 +222,7 @@ inline void escapeStep() {
   if (guard > 25) guard = 25;   // 長いループの直後でも暴発しないように
 
   if (elapsed + guard >= escCtl.durMs) {
-    stopMotors();
+    if (!stopMotors()) return false;
     if (escCtl.phase == ESC_TURN) {
       // 旋回が終わったら前進バーストへ
       escCtl.phase   = ESC_BURST;
@@ -305,13 +233,13 @@ inline void escapeStep() {
       // バースト完了。次のループで手を読み直して再計画する。
       escCtl.phase = ESC_IDLE;
     }
-    return;
+    return true;
   }
 
   if (escCtl.phase == ESC_TURN) {
-    setMotors(escCtl.turnDir * TURN_PWM, -escCtl.turnDir * TURN_PWM);
+    return setMotors(escCtl.turnDir * TURN_PWM, -escCtl.turnDir * TURN_PWM);
   } else {
     int pwm = escCtl.forward ? ESCAPE_PWM : -ESCAPE_PWM;
-    setMotors(pwm, pwm);
+    return setMotors(pwm, pwm);
   }
 }
