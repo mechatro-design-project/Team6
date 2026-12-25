@@ -2,47 +2,59 @@
 #include "Team6SensorConfig.h"
 
 namespace Team6 {
-static_assert(SensorConfig::IrToleranceUs < SensorConfig::IrHalfPeriodUs, "IR tolerance must be smaller than the half-period");
-static_assert(SensorConfig::IrRequiredCycles > 0, "IR pattern requires consecutive cycles");
-static_assert(SensorConfig::IrChannelWindowUs > (SensorConfig::IrRequiredCycles + 1) * 2 * SensorConfig::IrHalfPeriodUs + SensorConfig::IrSettleUs,
-              "IR channel window must accommodate complete cycles after settling");
-// Feed actual level changes from ONE selected KY-022. No hardware calls or waits.
-// The first edge establishes a boundary; partial pulses never count as a cycle.
+static_assert(SensorConfig::IrMinLowUs <= SensorConfig::IrMaxLowUs, "Invalid IR LOW limits");
+static_assert(SensorConfig::IrMinPeriodUs > SensorConfig::IrMaxLowUs &&
+              SensorConfig::IrMinPeriodUs <= SensorConfig::IrMaxPeriodUs, "Invalid IR period limits");
+static_assert(SensorConfig::IrRequiredPulses >= 2, "IR qualification requires pulse intervals");
+// One instance per receiver. Three complete LOW pulses and two falling-to-falling
+// periods qualify a signal. Initial LOW/partial pulses cannot count.
 class InfraredPatternMatcher {
  public:
   void reset() { *this = InfraredPatternMatcher{}; }
   void onEdge(bool high, uint32_t atUs) {
-    if (haveEdge_ && high == high_) return;
-    if (haveEdge_) {
-      const uint32_t width = atUs - edgeAtUs_;
-      const bool validHalf = width >= SensorConfig::IrHalfPeriodUs - SensorConfig::IrToleranceUs &&
-                             width <= SensorConfig::IrHalfPeriodUs + SensorConfig::IrToleranceUs;
-      if (high) {
-        lowWidthUs_ = width; validLow_ = validHalf;
-        if (!validHalf) cycles_ = 0;
-      } else {
-        highWidthUs_ = width;
-        const uint64_t period = uint64_t(lowWidthUs_) + width;
-        if (validLow_ && validHalf &&
-            period >= 2 * SensorConfig::IrHalfPeriodUs - SensorConfig::IrPeriodToleranceUs &&
-            period <= 2 * SensorConfig::IrHalfPeriodUs + SensorConfig::IrPeriodToleranceUs) {
-          if (cycles_ < SensorConfig::IrRequiredCycles) ++cycles_;
-          if (cycles_ >= SensorConfig::IrRequiredCycles) { matched_ = true; matchedAtUs_ = atUs; }
-        } else cycles_ = 0;
-        validLow_ = false;
+    if (haveLevel_ && high == high_) return;
+    haveLevel_ = true; high_ = high;
+    if (!high) {
+      periodUs_ = haveFall_ ? uint32_t(atUs - fallAtUs_) : 0;
+      highUs_ = haveRise_ ? uint32_t(atUs - riseAtUs_) : 0;
+      joinsPrevious_ = previousPulseValid_ && periodUs_ >= SensorConfig::IrMinPeriodUs &&
+                       periodUs_ <= SensorConfig::IrMaxPeriodUs;
+      if (!joinsPrevious_) invalidate();
+      fallAtUs_ = atUs; haveFall_ = waitingForRise_ = true;
+    } else {
+      riseAtUs_ = atUs; haveRise_ = true;
+      if (!waitingForRise_) return;
+      waitingForRise_ = false;
+      lowUs_ = atUs - fallAtUs_;
+      if (lowUs_ < SensorConfig::IrMinLowUs || lowUs_ > SensorConfig::IrMaxLowUs) {
+        invalidate(); return;
       }
+      pulses_ = joinsPrevious_ ? uint8_t(pulses_ + (pulses_ < SensorConfig::IrRequiredPulses)) : 1;
+      previousPulseValid_ = true;
+      if (pulses_ >= SensorConfig::IrRequiredPulses) { matched_ = true; matchedAtUs_ = atUs; }
     }
-    high_ = high; edgeAtUs_ = atUs; haveEdge_ = true;
+  }
+  void expire(uint32_t nowUs) {
+    if (waitingForRise_ && uint32_t(nowUs - fallAtUs_) > SensorConfig::IrMaxLowUs) {
+      waitingForRise_ = false; invalidate();
+    }
+    if (matched_ && uint32_t(nowUs - matchedAtUs_) >= SensorConfig::IrAuthorizationHoldMs * 1000) invalidate();
+    if (haveFall_ && uint32_t(nowUs - fallAtUs_) > SensorConfig::IrMaxPeriodUs + SensorConfig::IrMaxLowUs) {
+      pulses_ = 0; previousPulseValid_ = false;
+    }
   }
   bool matched() const { return matched_; }
   uint32_t matchedAtUs() const { return matchedAtUs_; }
-  uint32_t lowWidthUs() const { return lowWidthUs_; }
-  uint32_t highWidthUs() const { return highWidthUs_; }
-  uint8_t consecutiveCycles() const { return cycles_; }
+  uint32_t lowWidthUs() const { return lowUs_; }
+  uint32_t highWidthUs() const { return highUs_; }
+  uint32_t periodUs() const { return periodUs_; }
+  uint8_t consecutivePulses() const { return pulses_; }
  private:
-  bool haveEdge_ = false, high_ = true, matched_ = false, validLow_ = false;
-  uint8_t cycles_ = 0;
-  uint32_t edgeAtUs_ = 0, matchedAtUs_ = 0;
-  uint32_t lowWidthUs_ = 0, highWidthUs_ = 0;
+  void invalidate() { pulses_ = 0; previousPulseValid_ = false; matched_ = false; }
+  bool haveLevel_ = false, high_ = true, haveFall_ = false, haveRise_ = false;
+  bool waitingForRise_ = false, joinsPrevious_ = false, previousPulseValid_ = false, matched_ = false;
+  uint8_t pulses_ = 0;
+  uint32_t fallAtUs_ = 0, riseAtUs_ = 0, matchedAtUs_ = 0;
+  uint32_t lowUs_ = 0, highUs_ = 0, periodUs_ = 0;
 };
 }

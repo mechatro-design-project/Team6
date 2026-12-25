@@ -5,13 +5,16 @@ namespace Team6 {
 namespace SensorConfig {
 // Provisional limits: validate refresh periods and stopping distance with all sensors.
 constexpr uint32_t RingStaleMs = 300, EdgeStaleMs = 150, ImuStaleMs = 100;
-constexpr uint32_t IrStaleMs = 400, IrHoldMs = 200, IrSettleUs = 50;
-// Bracelet: 38kHz carrier gated ON 500us / OFF 500us (1kHz envelope).
-// Compare the demodulated KY-022 output, not the 38kHz carrier itself.
-constexpr uint32_t IrHalfPeriodUs = 500, IrToleranceUs = 150;
-constexpr uint32_t IrPeriodToleranceUs = 100;
-constexpr uint8_t IrRequiredCycles = 6;
-constexpr uint32_t IrChannelWindowUs = 12000, IrAuthorizationHoldMs = 400;
+constexpr uint32_t IrStaleMs = 100, IrHoldMs = 200;
+// Measured bracelet: 37.7-37.8kHz carrier, ~750us burst every ~25ms.
+// KY-022 demodulates the carrier; qualify its active-LOW pulse envelope only.
+constexpr uint32_t IrMinLowUs = 300, IrMaxLowUs = 1200;
+constexpr uint32_t IrMinPeriodUs = 22200, IrMaxPeriodUs = 28600;
+constexpr uint8_t IrRequiredPulses = 3;
+constexpr uint32_t IrAuthorizationHoldMs = 100;
+// Sample the settled MUX output, then select the NEXT channel on each timer tick.
+// 14 channels revisit every 280us nominally; measured pulse widths are quantized.
+constexpr uint32_t IrScanSlotUs = 20, IrMaximumTimerGapUs = 100;
 constexpr uint32_t I2cClockHz = 100000, ImuPeriodMs = 20;
 constexpr uint16_t I2cTimeoutMs = 5, TofTimeoutMs = 100;
 constexpr uint32_t TofTimingBudgetUs = 20000, TofPeriodMs = 30;

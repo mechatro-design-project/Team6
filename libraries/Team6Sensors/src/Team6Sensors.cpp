@@ -9,6 +9,9 @@
 #include <Wire.h>
 #include <VL53L0X.h>
 #include <driver/gpio.h>
+#include <driver/gptimer.h>
+#include <hal/gpio_ll.h>
+#include <soc/gpio_struct.h>
 #include <algorithm>
 
 namespace Team6 {
@@ -29,22 +32,30 @@ bool running = false, fault = true, calibrating = false, imuStarted = false;
 uint8_t benchSensorCount = 0; // 0 = full robot; 1 or 2 = bench subset
 bool benchFrontEdge = false;
 bool irStarted = false;
-bool irIsrAttached = false;
+gptimer_handle_t irTimer = nullptr;
+bool irTimerEnabled = false, irTimerRunning = false, irSampling = false;
 const char* error = "not initialized";
 uint32_t lastService = 0, lastHeartbeat = 0, lastImu = 0, calibrationStart = 0;
 uint8_t scanPhase = 0, edgeIndex = 0, ringIndex = 0, irIndex = 0;
-uint32_t irSelectedAt = 0;
 uint32_t irLastHit[14]{};
 bool irSeen[14]{};
-uint32_t irAuthorizedAt[14]{};
+uint32_t irAuthorizedAtUs[14]{};
 bool irAuthorizedSeen[14]{};
-struct IrEdge { uint32_t atUs; bool high; };
-constexpr uint8_t IrBufferSize = 64;
+struct IrEdge { uint32_t atUs; uint8_t channel; bool high; };
+constexpr uint8_t IrBufferSize = 128;
 IrEdge irEdges[IrBufferSize];
 uint8_t irEdgeCount = 0;
-bool irOverflow = false, irCapturing = false, irWindowOverflow = false;
+bool irOverflow = false;
+uint8_t irChannelCount = 14;
+uint8_t irSelectPins[4]{}; // runtime DRAM copy, safe for the timer ISR
+bool irPreviousHigh[14]{};
+uint16_t irKnownMask = 0, irLowSeenMask = 0;
+uint32_t irSampledUs[14]{}, irLowAtUs[14]{};
+uint32_t irLastScanUs = 0, irGeneration = 0, irAppliedGeneration = 0;
+uint32_t irTimingResets = 0, irMaxTimerGapUs = 0, irMonitoringStartedMs = 0;
+bool irHaveScan = false;
 portMUX_TYPE irMux = portMUX_INITIALIZER_UNLOCKED;
-InfraredPatternMatcher irMatcher;
+InfraredPatternMatcher irMatcher[14];
 uint16_t calibration[4][Samples]{};
 uint8_t sampleCount[4]{};
 
@@ -107,68 +118,112 @@ bool initializeImu() {
          writeByte(0x1B, 0) && writeByte(0x1C, 0) &&
          writeByte(0x37, 0x20) && writeByte(0x38, 1); // latched data-ready INT
 }
-void onIrEdge(void*) {
+bool IRAM_ATTR onIrTimer(gptimer_handle_t, const gptimer_alarm_event_data_t*, void*) {
   portENTER_CRITICAL_ISR(&irMux);
+  if (!irSampling) { portEXIT_CRITICAL_ISR(&irMux); return false; }
   const uint32_t atUs = micros();
-  const bool high = digitalRead(Team6Pins::IrSignal) == HIGH;
-  if (irCapturing && uint32_t(atUs - irSelectedAt) >= IrSettleUs) {
-    if (irEdgeCount < IrBufferSize) irEdges[irEdgeCount++] = {atUs, high};
+  if (irHaveScan) {
+    const uint32_t gap = atUs - irLastScanUs;
+    if (gap > irMaxTimerGapUs) irMaxTimerGapUs = gap;
+    if (gap > IrMaximumTimerGapUs) {
+      // Lost observation cannot be used as a valid pulse or period.
+      irKnownMask = irLowSeenMask = 0; irEdgeCount = 0;
+      ++irGeneration; ++irTimingResets;
+    }
+  }
+  irHaveScan = true; irLastScanUs = atUs;
+  const bool high = gpio_ll_get_level(&GPIO, Team6Pins::IrSignal) != 0;
+  const uint16_t bit = uint16_t(1U << irIndex);
+  if ((irKnownMask & bit) && high != irPreviousHigh[irIndex]) {
+    if (irEdgeCount < IrBufferSize) irEdges[irEdgeCount++] = {atUs, irIndex, high};
     else irOverflow = true;
   }
+  irKnownMask |= bit; irPreviousHigh[irIndex] = high; irSampledUs[irIndex] = atUs;
+  if (!high) { irLowSeenMask |= bit; irLowAtUs[irIndex] = atUs; }
+  irIndex = (irIndex + 1 == irChannelCount) ? 0 : irIndex + 1;
+  // Read BEFORE changing the address. Switch transients cannot create edge events.
+  for (uint8_t b = 0; b < 4; ++b) gpio_ll_set_level(&GPIO, irSelectPins[b], (irIndex >> b) & 1);
   portEXIT_CRITICAL_ISR(&irMux);
+  return false;
 }
-void selectIr(uint8_t channel) {
+void resetIrCapture() {
   portENTER_CRITICAL(&irMux);
-  irCapturing = false;
-  for (uint8_t b = 0; b < 4; ++b) digitalWrite(Team6Pins::IrSelect[b], (channel >> b) & 1);
-  irSelectedAt = micros();
+  irIndex = 0;
+  for (uint8_t pin : irSelectPins) gpio_ll_set_level(&GPIO, pin, 0);
   irEdgeCount = 0; irOverflow = false;
-  irCapturing = irStarted;
+  irKnownMask = irLowSeenMask = 0; irHaveScan = false; ++irGeneration;
   portEXIT_CRITICAL(&irMux);
-  irWindowOverflow = false; irMatcher.reset();
+  irMonitoringStartedMs = millis();
+}
+void stopIrTimer() {
+  portENTER_CRITICAL(&irMux); irSampling = false; portEXIT_CRITICAL(&irMux);
+  if (irTimerRunning) gptimer_stop(irTimer);
+  if (irTimerEnabled) gptimer_disable(irTimer);
+  if (irTimer) gptimer_del_timer(irTimer);
+  irTimer = nullptr; irTimerEnabled = irTimerRunning = false;
 }
 bool initializeIr() {
-  const auto pin = static_cast<gpio_num_t>(Team6Pins::IrSignal);
-  const auto installed = gpio_install_isr_service(0);
-  if (installed != ESP_OK && installed != ESP_ERR_INVALID_STATE) return false;
-  if (gpio_set_intr_type(pin, GPIO_INTR_ANYEDGE) != ESP_OK) return false;
-  if (gpio_isr_handler_add(pin, onIrEdge, nullptr) != ESP_OK) return false;
-  irIsrAttached = true;
+  irChannelCount = benchSensorCount ? benchSensorCount : 14;
+  for (uint8_t b = 0; b < 4; ++b) irSelectPins[b] = Team6Pins::IrSelect[b];
+  irTimingResets = irMaxTimerGapUs = 0;
+  resetIrCapture();
+  gptimer_config_t config{};
+  config.clk_src = GPTIMER_CLK_SRC_DEFAULT;
+  config.direction = GPTIMER_COUNT_UP;
+  config.resolution_hz = 1000000;
+  if (gptimer_new_timer(&config, &irTimer) != ESP_OK) return false;
+  gptimer_event_callbacks_t callbacks{}; callbacks.on_alarm = onIrTimer;
+  gptimer_alarm_config_t alarm{};
+  alarm.alarm_count = IrScanSlotUs; alarm.flags.auto_reload_on_alarm = true;
+  if (gptimer_register_event_callbacks(irTimer, &callbacks, nullptr) != ESP_OK ||
+      gptimer_set_alarm_action(irTimer, &alarm) != ESP_OK || gptimer_enable(irTimer) != ESP_OK) {
+    stopIrTimer(); return false;
+  }
+  irTimerEnabled = true;
+  portENTER_CRITICAL(&irMux); irSampling = true; portEXIT_CRITICAL(&irMux);
+  if (gptimer_start(irTimer) != ESP_OK) { stopIrTimer(); return false; }
+  irTimerRunning = true;
   return true;
 }
 void pollIr(uint32_t now) {
-  if (!irStarted || uint32_t(micros() - irSelectedAt) < IrSettleUs) return;
+  if (!irStarted) return;
   IrEdge pending[IrBufferSize];
+  uint32_t sampledUs[14], lowAtUs[14];
   portENTER_CRITICAL(&irMux);
   const uint8_t count = irEdgeCount;
   for (uint8_t i = 0; i < count; ++i) pending[i] = irEdges[i];
   irEdgeCount = 0;
-  irWindowOverflow = irWindowOverflow || irOverflow;
+  const bool overflow = irOverflow;
   irOverflow = false;
+  const uint16_t knownMask = irKnownMask, lowMask = irLowSeenMask;
+  const uint32_t generation = irGeneration, timingResets = irTimingResets, maxGap = irMaxTimerGapUs;
+  for (uint8_t i = 0; i < irChannelCount; ++i) { sampledUs[i] = irSampledUs[i]; lowAtUs[i] = irLowAtUs[i]; }
   portEXIT_CRITICAL(&irMux);
   const uint32_t nowUs = micros();
   now = millis();
-  for (uint8_t i = 0; i < count; ++i) {
-    if (!pending[i].high) { irLastHit[irIndex] = now - (nowUs - pending[i].atUs) / 1000; irSeen[irIndex] = true; }
-    if (!irWindowOverflow) irMatcher.onEdge(pending[i].high, pending[i].atUs);
+  if (overflow || generation != irAppliedGeneration) {
+    for (uint8_t i = 0; i < 14; ++i) { irMatcher[i].reset(); irAuthorizedSeen[i] = irSeen[i] = false; }
+    irAppliedGeneration = generation;
   }
-  auto& r = infrared[irIndex];
-  if (digitalRead(Team6Pins::IrSignal) == LOW) { irLastHit[irIndex] = now; irSeen[irIndex] = true; }
-  if (!irWindowOverflow && irMatcher.matched()) {
-    irAuthorizedAt[irIndex] = now - (nowUs - irMatcher.matchedAtUs()) / 1000;
-    irAuthorizedSeen[irIndex] = true;
-  }
-  if (irWindowOverflow) irAuthorizedSeen[irIndex] = false;
-  r.carrierDetected = SensorPolicy::carrierActive(irSeen[irIndex], irLastHit[irIndex], now);
-  r.authorizedDetected = irAuthorizedSeen[irIndex] && uint32_t(now - irAuthorizedAt[irIndex]) <= IrAuthorizationHoldMs;
-  r.sampledAtMs = now; r.status = irWindowOverflow ? DataStatus::Invalid : DataStatus::Valid;
-  auto& diag = irDiagnostic[irIndex];
-  diag.lowUs = irMatcher.lowWidthUs(); diag.highUs = irMatcher.highWidthUs();
-  diag.consecutiveCycles = irMatcher.consecutiveCycles();
-  diag.captureOverflow = irWindowOverflow; diag.sampledAtMs = now;
-  if (uint32_t(nowUs - irSelectedAt) >= IrChannelWindowUs) {
-    irIndex = (irIndex + 1) % (benchSensorCount ? benchSensorCount : 14);
-    selectIr(irIndex);
+  if (!overflow) for (uint8_t i = 0; i < count; ++i) irMatcher[pending[i].channel].onEdge(pending[i].high, pending[i].atUs);
+  for (uint8_t i = 0; i < irChannelCount; ++i) {
+    auto& r = infrared[i];
+    irMatcher[i].expire(nowUs);
+    if (lowMask & (1U << i)) { irLastHit[i] = now - (nowUs - lowAtUs[i]) / 1000; irSeen[i] = true; }
+    irAuthorizedSeen[i] = irMatcher[i].matched();
+    if (irAuthorizedSeen[i]) irAuthorizedAtUs[i] = irMatcher[i].matchedAtUs();
+    if (overflow) r.status = DataStatus::Invalid;
+    else if (knownMask & (1U << i)) {
+      r.sampledAtMs = now - (nowUs - sampledUs[i]) / 1000;
+      r.status = uint32_t(now - r.sampledAtMs) >= IrStaleMs ? DataStatus::Stale : DataStatus::Valid;
+    } else r.status = uint32_t(now - irMonitoringStartedMs) >= IrStaleMs ? DataStatus::Invalid : DataStatus::NotReady;
+    r.carrierDetected = r.status == DataStatus::Valid && SensorPolicy::carrierActive(irSeen[i], irLastHit[i], now);
+    r.authorizedDetected = r.status == DataStatus::Valid && irAuthorizedSeen[i] &&
+                           uint32_t(nowUs - irAuthorizedAtUs[i]) < IrAuthorizationHoldMs * 1000;
+    auto& diag = irDiagnostic[i];
+    diag.lowUs = irMatcher[i].lowWidthUs(); diag.highUs = irMatcher[i].highWidthUs(); diag.periodUs = irMatcher[i].periodUs();
+    diag.consecutivePulses = irMatcher[i].consecutivePulses(); diag.captureOverflow = overflow;
+    diag.timingResets = timingResets; diag.maxTimerGapUs = maxGap; diag.sampledAtMs = r.sampledAtMs;
   }
 }
 int16_t signed16(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
@@ -251,13 +306,7 @@ void pollTof(uint8_t i) {
 }
 
 bool beginSensors(SensorLayout layout) {
-  portENTER_CRITICAL(&irMux);
-  irCapturing = false;
-  portEXIT_CRITICAL(&irMux);
-  if (irIsrAttached) {
-    gpio_isr_handler_remove(static_cast<gpio_num_t>(Team6Pins::IrSignal));
-    irIsrAttached = false;
-  }
+  stopIrTimer();
   benchFrontEdge = layout == SensorLayout::DualSensorFrontBench;
   benchSensorCount = layout == SensorLayout::SingleSensorBench ? 1 :
                      (layout == SensorLayout::DualSensorBench || benchFrontEdge) ? 2 : 0;
@@ -268,6 +317,7 @@ bool beginSensors(SensorLayout layout) {
     infrared[i].directionDeg = InfraredDirectionsDeg[i];
     irSeen[i] = false;
     irAuthorizedSeen[i] = false;
+    irMatcher[i].reset();
   }
   for (uint8_t i = 0; i < 4; ++i) { edge[i].directionDeg = EdgeDirectionsDeg[i]; holdLow(Team6Pins::EdgeXshut[i]); }
   // OD HIGH is release, not driven HIGH. Pull-up is on ESP32's 3.3V rail.
@@ -280,7 +330,6 @@ bool beginSensors(SensorLayout layout) {
   pinMode(Team6Pins::ImuInt, INPUT); // latch is cleared by INT_STATUS polling
   irStarted = initializeIr();
   if (!irStarted) for (auto& r : infrared) r.status = DataStatus::Invalid;
-  irIndex = 0; selectIr(0);
   bool resetOk = false;
   for (uint8_t attempt = 0; attempt < 6 && !resetOk; ++attempt) {
     link.begin(millis(), ackHigh());
@@ -320,11 +369,11 @@ bool beginSensors(SensorLayout layout) {
   }
   imuStarted = initializeImu();
   if (!imuStarted) imu.status = DataStatus::Invalid;
-  irIndex = 0; selectIr(0); // discard capture accumulated during blocking startup
+  resetIrCapture(); // discard capture accumulated during blocking startup
   lastService = lastHeartbeat = millis(); lastImu = 0;
   scanPhase = edgeIndex = ringIndex = 0;
   fault = false; running = true;
-  error = !irStarted ? "IR interrupt initialization failed" :
+  error = !irStarted ? "IR timer initialization failed" :
           !imuStarted ? "MPU6050 initialization failed" : "none";
   return imuStarted && irStarted;
 }
@@ -370,11 +419,12 @@ bool edgeHasFallRisk(const EdgeReading& reading) {
 InfraredReadings getInfraredReadings() {
   auto out = infrared;
   const auto now = millis();
+  const auto nowUs = micros();
   for (uint8_t i = 0; i < 14; ++i) {
     out[i] = SensorPolicy::fresh(out[i], now, IrStaleMs);
     out[i].carrierDetected = out[i].status == DataStatus::Valid && SensorPolicy::carrierActive(irSeen[i], irLastHit[i], now);
     out[i].authorizedDetected = out[i].status == DataStatus::Valid && irAuthorizedSeen[i] &&
-                              uint32_t(now - irAuthorizedAt[i]) <= IrAuthorizationHoldMs;
+                              uint32_t(nowUs - irAuthorizedAtUs[i]) < IrAuthorizationHoldMs * 1000;
   }
   return out;
 }

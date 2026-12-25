@@ -5,12 +5,11 @@
 
 using namespace Team6;
 
-void pulses(InfraredPatternMatcher& matcher, uint32_t& at, uint32_t lowUs, uint32_t highUs, unsigned cycles) {
-  matcher.onEdge(false, at);
-  for (unsigned i = 0; i < cycles; ++i) {
-    at += lowUs; matcher.onEdge(true, at);
-    at += highUs; matcher.onEdge(false, at);
-  }
+void pulse(InfraredPatternMatcher& matcher, uint32_t fall, uint32_t lowUs) {
+  matcher.onEdge(false, fall); matcher.onEdge(true, fall + lowUs);
+}
+void train(InfraredPatternMatcher& matcher, uint32_t first, uint32_t periodUs, uint32_t lowUs, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) pulse(matcher, first + i * periodUs, lowUs);
 }
 
 int main() {
@@ -46,32 +45,46 @@ int main() {
   assert(!SensorPolicy::carrierActive(true, UINT32_MAX - 50, 150));
 
   InfraredPatternMatcher match;
-  uint32_t at = 100;
-  pulses(match, at, 500, 500, 5); assert(!match.matched());
-  pulses(match, at, 500, 500, 1); assert(match.matched());
-  assert(match.matchedAtUs() == at);
-  at += 10000; match.onEdge(true, at);
-  assert(match.matchedAtUs() != at); // a long gap cannot refresh authorization
+  train(match, 100, 25000, 700, 2);
+  assert(match.consecutivePulses() == 2 && !match.matched());
+  pulse(match, 50100, 700);
+  assert(match.matched() && match.matchedAtUs() == 50800);
+  assert(match.periodUs() == 25000 && match.lowWidthUs() == 700 && match.highWidthUs() == 24300);
+  match.expire(150799); assert(match.matched());
+  match.expire(150800); assert(!match.matched()); // exactly 100ms after last complete match
   match.reset(); assert(!match.matched());
 
-  // Wrong repetition frequency, wrong duty ratio, isolated activity, and noise.
-  for (const auto width : {200u, 650u, 1000u, 1500u}) {
-    match.reset(); at = 0; pulses(match, at, width, width, 20); assert(!match.matched());
+  for (const auto period : {22200u, 25000u, 28600u}) {
+    for (const auto low : {300u, 700u, 1200u}) {
+      match.reset(); train(match, 1000, period, low, 3); assert(match.matched());
+    }
   }
-  match.reset(); at = 0; pulses(match, at, 500, 2000, 20); assert(!match.matched());
-  match.reset(); at = 0; match.onEdge(false, at); assert(!match.matched());
-  match.onEdge(true, 500); assert(!match.matched());
-  // A bad half-period breaks the consecutive-cycle requirement.
-  match.reset(); at = 0; pulses(match, at, 500, 500, 5);
-  at += 100; match.onEdge(true, at); at += 100; match.onEdge(false, at);
-  pulses(match, at, 500, 500, 5); assert(!match.matched());
-  pulses(match, at, 500, 500, 1); assert(match.matched());
-  // Inclusive tolerance boundaries and micros() rollover.
-  match.reset(); at = UINT32_MAX - 2000;
-  pulses(match, at, 350, 650, 6); assert(match.matched());
-  match.reset(); at = 0; pulses(match, at, 349, 500, 20); assert(!match.matched());
-  // Separate receiver windows cannot combine partial signals into authorization.
-  match.reset(); at = 0; pulses(match, at, 500, 500, 5); match.reset();
-  pulses(match, at, 500, 500, 5); assert(!match.matched());
-  std::puts("PASS: ToF limits, fall risk, stale data, rollover, 1kHz pattern, rejection and channel isolation");
+  for (const auto period : {22199u, 28601u, 20000u, 30000u, 50000u}) {
+    match.reset(); train(match, 1000, period, 700, 10); assert(!match.matched());
+  }
+  for (const auto low : {0u, 299u, 1201u, 3000u}) {
+    match.reset(); train(match, 1000, 25000, low, 10); assert(!match.matched());
+  }
+  match.reset(); train(match, 0, 1000, 500, 20); assert(!match.matched()); // old 1kHz must fail
+  match.reset(); match.onEdge(true, 700); assert(match.consecutivePulses() == 0); // initial partial LOW
+  pulse(match, 25000, 700); pulse(match, 50000, 700); assert(!match.matched());
+  pulse(match, 75000, 700); assert(match.matched());
+  pulse(match, 100000, 2000); assert(!match.matched() && match.consecutivePulses() == 0);
+  train(match, 125000, 25000, 700, 2); assert(!match.matched());
+  pulse(match, 175000, 700); assert(match.matched());
+  pulse(match, 225000, 700); assert(!match.matched() && match.consecutivePulses() == 1); // missing burst
+  match.reset(); match.onEdge(false, 100); match.expire(1301); assert(!match.matched()); // stuck LOW
+  match.onEdge(true, 2000); assert(match.consecutivePulses() == 0);
+  // Qualification and its timeout both survive micros() rollover.
+  match.reset(); const uint32_t start = UINT32_MAX - 10000;
+  train(match, start, 25000, 700, 3); assert(match.matched());
+  const uint32_t matchedAt = start + 50700;
+  match.expire(matchedAt + 99999); assert(match.matched());
+  match.expire(matchedAt + 100000); assert(!match.matched());
+  // Separate receivers cannot combine two partial sequences into one match.
+  InfraredPatternMatcher other;
+  match.reset(); train(match, 1000, 25000, 700, 2);
+  train(other, 1000, 25000, 700, 2); assert(!match.matched() && !other.matched());
+  pulse(other, 51000, 700); assert(other.matched() && !match.matched());
+  std::puts("PASS: ToF/fall risk, stale data, 40Hz pulse/period boundaries, three pulses, noise, timeout, rollover and receiver isolation");
 }

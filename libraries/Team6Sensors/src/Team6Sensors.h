@@ -23,7 +23,7 @@ struct EdgeReading {
 struct InfraredReading {
   float directionDeg = 0;
   bool carrierDetected = false; // KY-022 output activity, held for 200ms
-  bool authorizedDetected = false; // matched 500us ON/OFF envelope; NOT a unique sender ID
+  bool authorizedDetected = false; // three valid ~40Hz bursts; NOT a unique sender ID
   DataStatus status = DataStatus::NotReady;
   uint32_t sampledAtMs = 0;
 };
@@ -42,8 +42,9 @@ struct TofDiagnostic {
   uint32_t checkedAtMs = 0, resultAtMs = 0;
 };
 struct InfraredDiagnostic {
-  uint32_t lowUs = 0, highUs = 0, sampledAtMs = 0;
-  uint8_t consecutiveCycles = 0;
+  uint32_t lowUs = 0, highUs = 0, periodUs = 0, sampledAtMs = 0;
+  uint32_t timingResets = 0, maxTimerGapUs = 0;
+  uint8_t consecutivePulses = 0;
   bool captureOverflow = false;
 };
 using DistanceReadings = std::array<DistanceReading, DISTANCE_SENSOR_COUNT>;

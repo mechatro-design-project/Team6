@@ -65,12 +65,16 @@ void loop() {
   } else if (outputRow < 10) {
     const uint8_t i = outputRow - 8;
     const auto raw = Team6::getInfraredDiagnostic(i);
-    Serial.printf("irraw,sensor=%u,lowUs=%lu,highUs=%lu,cycles=%u,overflow=%u\n",
-                  i, (unsigned long)raw.lowUs, (unsigned long)raw.highUs,
-                  raw.consecutiveCycles, raw.captureOverflow);
+    Serial.printf("irraw,sensor=%u,lowUs=%lu,periodUs=%lu,pulses=%u,overflow=%u\n",
+                  i, (unsigned long)raw.lowUs, (unsigned long)raw.periodUs,
+                  raw.consecutivePulses, raw.captureOverflow);
+  } else if (outputRow == 10) {
+    const auto raw = Team6::getInfraredDiagnostic();
+    Serial.printf("irscan,maxGapUs=%lu,timingResets=%lu\n",
+                  (unsigned long)raw.maxTimerGapUs, (unsigned long)raw.timingResets);
   } else {
     Serial.printf("error=%s,edgeSafe=%u (always 0 in bench mode)\n",
                   Team6::lastSensorError(), Team6::allEdgesSafe());
   }
-  outputRow = (outputRow + 1) % 11;
+  outputRow = (outputRow + 1) % 12;
 }
