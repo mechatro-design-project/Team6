@@ -15,9 +15,13 @@ constexpr uint8_t kPowerManagement = 0x6B;
 constexpr uint8_t kWhoAmI = 0x75;
 constexpr double kGyroCountsPerDegreePerSecond = 131.0;  // ±250 deg/s.
 constexpr double kClockwiseSign = -1.0;  // Assumes the sensor's +Z points up.
+// Robot GY-521: one-turn estimates before correction were 357.5 deg right and 357.7 deg left.
+constexpr double kGyroZGain = 1.0067;
 constexpr uint32_t kSampleIntervalUs = 10000;
 constexpr uint32_t kMaximumSampleGapUs = 50000;
 constexpr int kCalibrationSamples = 100;
+constexpr uint32_t kCalibrationSettleMs = 1000;
+constexpr double kCalibrationMaxSpreadDps = 3.0;
 constexpr double kDegToRad = 3.141592653589793 / 180.0;
 
 struct TravelCalibration {
@@ -40,8 +44,17 @@ bool headingValid = false;
 double headingDeg = 0.0;
 double biasDps = 0.0;
 double previousDps = 0.0;
+int32_t latestGyZRaw = 0;
 uint32_t lastSampleUs = 0;
 uint32_t lastPrintMs = 0;
+const char* headingError = nullptr;
+
+void reportHeadingError(const char* message) {
+  headingValid = false;
+  headingError = message;
+  lastPrintMs = millis();
+  Serial.println(headingError);
+}
 
 bool readRegisters(uint8_t firstRegister, uint8_t* bytes, size_t count) {
   Wire.beginTransmission(kMpuAddress);
@@ -50,7 +63,9 @@ bool readRegisters(uint8_t firstRegister, uint8_t* bytes, size_t count) {
   if (Wire.requestFrom(kMpuAddress, count, true) != count) return false;
 
   for (size_t i = 0; i < count; ++i) {
-    bytes[i] = static_cast<uint8_t>(Wire.read());
+    const int value = Wire.read();
+    if (value < 0) return false;
+    bytes[i] = static_cast<uint8_t>(value);
   }
   return true;
 }
@@ -62,13 +77,12 @@ bool writeRegister(uint8_t address, uint8_t value) {
   return Wire.endTransmission() == 0;
 }
 
-bool readGyroZDps(double& rateDps) {
+bool readGyroZRaw(int32_t& raw) {
   uint8_t bytes[2];
   if (!readRegisters(kGyroZHigh, bytes, sizeof(bytes))) return false;
 
-  const uint16_t raw = (static_cast<uint16_t>(bytes[0]) << 8) | bytes[1];
-  const int32_t signedRaw = raw < 0x8000 ? raw : static_cast<int32_t>(raw) - 65536;
-  rateDps = signedRaw / kGyroCountsPerDegreePerSecond;
+  const uint16_t bits = (static_cast<uint16_t>(bytes[0]) << 8) | bytes[1];
+  raw = bits < 0x8000 ? bits : static_cast<int32_t>(bits) - 65536;
   return true;
 }
 
@@ -77,14 +91,29 @@ bool calibrateGyro() {
   double minRate = 250.0;
   double maxRate = -250.0;
   for (int i = 0; i < kCalibrationSamples; ++i) {
-    double rateDps;
-    if (!readGyroZDps(rateDps)) return false;
+    int32_t raw;
+    if (!readGyroZRaw(raw)) {
+      Serial.print("Gyro calibration read failed at sample ");
+      Serial.println(i + 1);
+      reportHeadingError("Calibration failed: GyZ read error. Check I2C wiring and reset.");
+      return false;
+    }
+    const double rateDps = raw / kGyroCountsPerDegreePerSecond;
     sum += rateDps;
     if (rateDps < minRate) minRate = rateDps;
     if (rateDps > maxRate) maxRate = rateDps;
     delay(kSampleIntervalUs / 1000);
   }
-  if (maxRate - minRate > 3.0) return false;
+  const double spreadDps = maxRate - minRate;
+  if (spreadDps > kCalibrationMaxSpreadDps) {
+    Serial.print("GyZ spread during calibration: ");
+    Serial.print(spreadDps, 2);
+    Serial.print(" deg/s (limit: ");
+    Serial.print(kCalibrationMaxSpreadDps, 2);
+    Serial.println(" deg/s).");
+    reportHeadingError("Calibration failed: GyZ varied too much. Keep the board still and reset.");
+    return false;
+  }
   biasDps = sum / kCalibrationSamples;
   return true;
 }
@@ -132,6 +161,13 @@ bool finishEstimatedMove() {
 void printPosition() {
   Serial.print("Heading deg: ");
   Serial.print(headingDeg, 1);
+  Serial.print("  GyZ: ");
+  Serial.print(latestGyZRaw / kGyroCountsPerDegreePerSecond, 2);
+  Serial.print(" deg/s  raw: ");
+  Serial.print(latestGyZRaw);
+  Serial.print("  Yaw rate: ");
+  Serial.print(previousDps, 2);
+  Serial.print(" deg/s");
   if (pendingTravelMm != 0.0) {
     Serial.println("  X/Y: move pending");
   } else if (positionLost || !havePositionEstimate) {
@@ -190,7 +226,7 @@ void pollCommands() {
 void setup() {
   Serial.begin(115200);
   if (!Wire.begin(kI2cSda, kI2cScl, 100000)) {
-    Serial.println("I2C initialization failed.");
+    reportHeadingError("I2C initialization failed.");
     return;
   }
   Wire.setTimeOut(20);
@@ -199,44 +235,68 @@ void setup() {
   uint8_t deviceId = 0;
   if (!readRegisters(kWhoAmI, &deviceId, 1) || deviceId != kMpuAddress ||
       !writeRegister(kPowerManagement, 0x01)) {
-    Serial.println("MPU6050 not found at 0x68 or wake-up failed.");
+    reportHeadingError("MPU6050 not found at 0x68 or wake-up failed.");
     return;
   }
   delay(100);
   if (!writeRegister(kFilterConfig, 0x03) ||
       !writeRegister(kGyroConfig, 0x00) ||
       !writeRegister(kSampleRateDivider, 9)) {
-    Serial.println("MPU6050 configuration failed.");
+    reportHeadingError("MPU6050 configuration failed.");
     return;
   }
   delay(100);
 
-  Serial.println("Keep the robot still while calibrating the gyro.");
-  if (!calibrateGyro()) {
-    Serial.println("Calibration failed. Check wiring and reset while stationary.");
-    return;
-  }
-  lastSampleUs = micros();
-  headingValid = true;
+  Serial.println("Keep the board still. Gyro calibration starts in 1 second.");
+  delay(kCalibrationSettleMs);
+  if (!calibrateGyro()) return;
+  Serial.print("GyZ offset: ");
+  Serial.print(biasDps, 2);
+  Serial.println(" deg/s");
   Serial.println("Heading origin set to 0 deg. X and Y: NotReady.");
   Serial.println("Register measured distance per 500 ms straight motor pulse, including braking.");
   Serial.println("Commands: cal PWM DISTANCE_MM | start PWM | end | abort");
+
+  // Start measuring sample intervals after the startup messages.
+  lastSampleUs = micros();
+  lastPrintMs = millis();
+  headingValid = true;
 }
 
 void loop() {
-  if (!headingValid) return;
+  if (!headingValid) {
+    const uint32_t nowMs = millis();
+    if (headingError && nowMs - lastPrintMs >= 1000) {
+      lastPrintMs = nowMs;
+      Serial.println(headingError);
+    }
+    return;
+  }
   const uint32_t sampleUs = micros();
   const uint32_t elapsedUs = sampleUs - lastSampleUs;
   if (elapsedUs >= kSampleIntervalUs) {
-    double rawDps;
-    if (elapsedUs > kMaximumSampleGapUs || !readGyroZDps(rawDps) ||
-        fabs(rawDps) >= 249.0) {
-      headingValid = false;
-      Serial.println("Heading invalid: lost or saturated sample. Reset to set a new origin.");
+    if (elapsedUs > kMaximumSampleGapUs) {
+      static char message[112];
+      snprintf(message, sizeof(message),
+               "Heading invalid: sample timeout (%lu.%03lu ms, limit %lu ms). Reset to set a new origin.",
+               static_cast<unsigned long>(elapsedUs / 1000),
+               static_cast<unsigned long>(elapsedUs % 1000),
+               static_cast<unsigned long>(kMaximumSampleGapUs / 1000));
+      reportHeadingError(message);
       return;
     }
-
-    const double rateDps = kClockwiseSign * (rawDps - biasDps);
+    int32_t raw;
+    if (!readGyroZRaw(raw)) {
+      reportHeadingError("Heading invalid: I2C GyZ read failed. Check wiring and reset.");
+      return;
+    }
+    const double rawDps = raw / kGyroCountsPerDegreePerSecond;
+    if (fabs(rawDps) >= 249.0) {
+      reportHeadingError("Heading invalid: saturated gyro sample. Reset to set a new origin.");
+      return;
+    }
+    latestGyZRaw = raw;
+    const double rateDps = kClockwiseSign * (rawDps - biasDps) * kGyroZGain;
     headingDeg = fmod(headingDeg + (previousDps + rateDps) * 0.5 * elapsedUs / 1000000.0,
                       360.0);
     if (headingDeg < 0.0) headingDeg += 360.0;
