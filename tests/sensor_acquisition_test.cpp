@@ -8,9 +8,18 @@
 #include <Wire.h>
 #include <VL53L0X.h>
 #include <driver/gpio.h>
+#include <driver/gptimer.h>
+#include <soc/gpio_struct.h>
 #include "../libraries/Team6Sensors/src/Team6Pins.h"
 #include "../libraries/Team6Sensors/src/Team6Sync.h"
 
+struct FakeTimer {
+  bool running = false, enabled = false, allocated = false;
+  uint64_t nextUs = 0, periodUs = 20;
+  gptimer_alarm_cb_t callback = nullptr;
+  void* arg = nullptr;
+} timer;
+gpio_dev_t GPIO;
 namespace Fake {
 struct Device {
   bool connected = true, enabled = false, ready = false;
@@ -20,17 +29,16 @@ struct Device {
   uint32_t periodUs = 30000;
 };
 std::array<Device, 18> devices;
-std::array<uint32_t, 14> irHalfUs{}; // 0=no signal; otherwise demodulated pulse half-period
+struct IrSignal { uint32_t periodUs = 0, lowUs = 700, phaseUs = 0; bool stuckLow = false; };
+std::array<IrSignal, 14> irSignals;
 std::array<int, 64> levels{};
 Team6Sync::Slave nano;
 uint32_t appliedGeneration = 0;
 uint8_t appliedCount = 0;
 uint64_t nowUs = 0;
 unsigned transactions = 0, gpioReads = 0;
-bool irqAvailable = true;
-void (*irq)(void*) = nullptr;
-void* irqArg = nullptr;
-bool previousIrHigh = true;
+int timerFailure = 0;
+bool suppressTimer = false;
 uint8_t txAddress = 0, reg = 0, rxIndex = 0, txCount = 0;
 uint8_t tx[16]{}, rx[32]{};
 
@@ -41,11 +49,9 @@ int channel() {
 }
 bool irHigh() {
   const int c = channel();
-  return c >= 14 || !irHalfUs[c] || (nowUs / irHalfUs[c]) % 2 != 0;
-}
-void emitIr() {
-  const bool high = irHigh();
-  if (high != previousIrHigh) { previousIrHigh = high; if (irq) irq(irqArg); }
+  if (c >= 14) return true;
+  const auto& s = irSignals[c];
+  return !s.stuckLow && (!s.periodUs || (nowUs + s.phaseUs) % s.periodUs >= s.lowUs);
 }
 void enable(unsigned i, bool enabled) {
   auto& d = devices[i];
@@ -55,7 +61,7 @@ void enable(unsigned i, bool enabled) {
 void advanceUs(uint32_t us) {
   const uint64_t end = nowUs + us;
   while (nowUs < end) {
-    nowUs += std::min<uint64_t>(50, end - nowUs);
+    nowUs += std::min<uint64_t>(20, end - nowUs);
     nano.tick(uint32_t(nowUs / 1000), levels[Team6Pins::Request] != LOW);
     if (nano.resetGeneration != appliedGeneration) {
       for (unsigned i = 0; i < 14; ++i) enable(i, false);
@@ -67,7 +73,10 @@ void advanceUs(uint32_t us) {
         d.ready = true; d.nextUs = nowUs + d.periodUs;
       }
     }
-    emitIr();
+    if (timer.running && nowUs >= timer.nextUs) {
+      timer.nextUs = nowUs + timer.periodUs;
+      if (!suppressTimer && timer.callback) timer.callback(&timer, nullptr, timer.arg);
+    }
   }
 }
 int find(uint8_t address) {
@@ -82,10 +91,10 @@ int find(uint8_t address) {
   return found;
 }
 void reset() {
-  devices = {}; levels.fill(HIGH); irHalfUs.fill(0);
+  devices = {}; levels.fill(HIGH); irSignals = {};
   nowUs = 0; transactions = gpioReads = 0;
   appliedGeneration = 0; appliedCount = 0;
-  irqAvailable = true; irq = nullptr; irqArg = nullptr; previousIrHigh = true;
+  timerFailure = 0; suppressTimer = false; timer = {};
   nano.begin(0, true);
 }
 }
@@ -93,7 +102,7 @@ void reset() {
 uint32_t millis() { return uint32_t(Fake::nowUs / 1000); }
 uint32_t micros() { return uint32_t(Fake::nowUs); }
 void delay(uint32_t ms) { Fake::advanceUs(ms * 1000); }
-void digitalWrite(uint8_t pin, int level) { Fake::levels[pin] = level; Fake::emitIr(); }
+void digitalWrite(uint8_t pin, int level) { Fake::levels[pin] = level; }
 int digitalRead(uint8_t pin) {
   ++Fake::gpioReads;
   if (pin == Team6Pins::Ack) return !Fake::nano.ackLow;
@@ -108,12 +117,26 @@ int gpio_set_direction(gpio_num_t pin, int mode) {
   return ESP_OK;
 }
 int gpio_set_pull_mode(gpio_num_t, int) { return ESP_OK; }
-int gpio_install_isr_service(int) { return Fake::irqAvailable ? ESP_OK : 99; }
-int gpio_set_intr_type(gpio_num_t, int) { return ESP_OK; }
-int gpio_isr_handler_add(gpio_num_t, void (*handler)(void*), void* arg) {
-  Fake::irq = handler; Fake::irqArg = arg; return ESP_OK;
+int gptimer_new_timer(const gptimer_config_t*, gptimer_handle_t* out) {
+  if (Fake::timerFailure == 1) return 99;
+  timer.allocated = true; *out = &timer; return ESP_OK;
 }
-int gpio_isr_handler_remove(gpio_num_t) { Fake::irq = nullptr; return ESP_OK; }
+int gptimer_register_event_callbacks(gptimer_handle_t t, const gptimer_event_callbacks_t* callbacks, void* arg) {
+  if (Fake::timerFailure == 2) return 99;
+  t->callback = callbacks->on_alarm; t->arg = arg; return ESP_OK;
+}
+int gptimer_set_alarm_action(gptimer_handle_t t, const gptimer_alarm_config_t* alarm) {
+  if (Fake::timerFailure == 3) return 99;
+  t->periodUs = alarm->alarm_count; return ESP_OK;
+}
+int gptimer_enable(gptimer_handle_t t) { if (Fake::timerFailure == 4) return 99; t->enabled = true; return ESP_OK; }
+int gptimer_start(gptimer_handle_t t) {
+  if (Fake::timerFailure == 5) return 99;
+  t->running = true; t->nextUs = Fake::nowUs + t->periodUs; return ESP_OK;
+}
+int gptimer_stop(gptimer_handle_t t) { t->running = false; return ESP_OK; }
+int gptimer_disable(gptimer_handle_t t) { t->enabled = false; return ESP_OK; }
+int gptimer_del_timer(gptimer_handle_t t) { t->allocated = false; return ESP_OK; }
 FakeWire Wire;
 void FakeWire::beginTransmission(uint8_t address) { Fake::txAddress = address; Fake::txCount = 0; }
 std::size_t FakeWire::write(uint8_t byte) { Fake::tx[Fake::txCount++] = byte; return 1; }
@@ -187,15 +210,35 @@ int main() {
   assert(getDistanceReadings()[0].status == DataStatus::Valid);
   Fake::devices[1].connected = true;
 
-  // Two authorized directions and one active but wrong-frequency direction.
-  Fake::irHalfUs[0] = Fake::irHalfUs[5] = 500; Fake::irHalfUs[1] = 1000;
-  run(500);
+  // All 14 receivers can qualify concurrently despite independent burst phases.
+  for (unsigned i = 0; i < 14; ++i) Fake::irSignals[i] = {25000, 700, i * 1373, false};
+  run(90);
   auto ir = getInfraredReadings();
+  for (const auto& r : ir) assert(r.status == DataStatus::Valid && r.authorizedDetected);
+  // Keep all directions refreshed across repeated periods and 20ms main-loop work.
+  for (unsigned i = 0; i < 30; ++i) {
+    Fake::advanceUs(20000); updateSensors();
+    for (const auto& r : getInfraredReadings()) assert(r.authorizedDetected);
+  }
+  Fake::irSignals[1].periodUs = 50000; // valid width, wrong frequency
+  Fake::irSignals[2].lowUs = 2500;    // valid frequency, wrong width
+  Fake::irSignals[3] = {1000, 500, 0, false}; // old 1kHz waveform must be rejected
+  Fake::irSignals[4].stuckLow = true;
+  run(150); ir = getInfraredReadings();
   assert(ir[0].authorizedDetected && ir[5].authorizedDetected);
-  assert(ir[1].carrierDetected && !ir[1].authorizedDetected);
-  assert(ir[2].status == DataStatus::Valid && !ir[2].authorizedDetected);
-  Fake::irHalfUs.fill(0); run(500);
+  for (unsigned i = 1; i <= 4; ++i) assert(!ir[i].authorizedDetected);
+  Fake::irSignals = {}; run(101);
   for (const auto& r : getInfraredReadings()) assert(!r.authorizedDetected);
+
+  // A delayed timer scan cannot invent a pulse or preserve old qualification.
+  for (auto& s : Fake::irSignals) s = {25000, 700, 0, false};
+  run(90); assert(getInfraredReadings()[0].authorizedDetected);
+  Fake::suppressTimer = true; run(101);
+  for (const auto& r : getInfraredReadings()) assert(r.status == DataStatus::Stale && !r.authorizedDetected);
+  Fake::suppressTimer = false; run(1);
+  for (const auto& r : getInfraredReadings()) assert(!r.authorizedDetected);
+  assert(getInfraredDiagnostic(0).timingResets > 0);
+  run(90); assert(getInfraredReadings()[0].authorizedDetected);
 
   const unsigned ioBefore = Fake::transactions;
   const auto snapshot = getEdgeReadings();
@@ -218,10 +261,9 @@ int main() {
   assert(!edgeCalibrationActive() && !getEdgeReadings()[0].calibrated && !allEdgesSafe());
 
   // Capture overflow must revoke permission instead of interpreting lost edges.
-  const int overflowChannel = Fake::channel();
-  Fake::irHalfUs.fill(100); Fake::advanceUs(50000); updateSensors();
-  assert(getInfraredReadings()[overflowChannel].status == DataStatus::Invalid);
-  assert(!getInfraredReadings()[overflowChannel].authorizedDetected);
+  for (auto& s : Fake::irSignals) s = {500, 250, 0, false};
+  Fake::advanceUs(50000); updateSensors();
+  for (const auto& r : getInfraredReadings()) assert(r.status == DataStatus::Invalid && !r.authorizedDetected);
 
   // Sparse bench addresses and front-only calibration use the same implementation.
   Fake::reset();
@@ -233,9 +275,12 @@ int main() {
   assert(getEdgeReadings()[0].calibrated && getEdgeReadings()[0].baselineMm == 39);
   assert(!getEdgeReadings()[1].calibrated && !allEdgesSafe());
 
-  // All channels unmonitorable when interrupt initialization fails.
-  Fake::irqAvailable = false;
-  assert(!beginSensors(SensorLayout::DualSensorFrontBench)); run(100);
-  for (const auto& r : getInfraredReadings()) assert(r.status == DataStatus::Invalid && !r.authorizedDetected);
+  // Every timer setup failure must invalidate IR and release its timer resource.
+  for (int stage = 1; stage <= 5; ++stage) {
+    Fake::timerFailure = stage;
+    assert(!beginSensors(SensorLayout::DualSensorFrontBench)); run(100);
+    assert(!timer.allocated && !timer.running && !timer.enabled);
+    for (const auto& r : getInfraredReadings()) assert(r.status == DataStatus::Invalid && !r.authorizedDetected);
+  }
   std::puts("PASS: actual acquisition, 18 addresses, four-edge calibration, invalid/range failure, stale data, faults, IR directions and sparse bench");
 }

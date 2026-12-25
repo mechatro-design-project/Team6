@@ -7,6 +7,7 @@ using portMUX_TYPE = int;
 #define portEXIT_CRITICAL(x) ((void)(x))
 #define portENTER_CRITICAL_ISR(x) ((void)(x))
 #define portEXIT_CRITICAL_ISR(x) ((void)(x))
+#define IRAM_ATTR
 uint32_t millis();
 uint32_t micros();
 void delay(uint32_t ms);
